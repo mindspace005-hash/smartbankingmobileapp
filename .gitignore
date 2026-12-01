@@ -33,6 +33,7 @@ obj/
 # ==========================================
 *.keystore
 *.jks
+android/keystore.properties
 # Allow default debug keystore for development builds
 !android/app/debug.keystore
 

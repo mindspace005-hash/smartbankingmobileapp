@@ -6,6 +6,7 @@ import {
   ScrollView,
   TouchableOpacity,
   RefreshControl,
+  ActivityIndicator,
 } from 'react-native';
 import {
   CheckCircle2,
@@ -15,6 +16,8 @@ import {
   HandCoins,
   FileCheck2,
   Clock,
+  FileDown,
+  Printer,
 } from 'lucide-react-native';
 import { useAuth } from '../../../context/AuthContext';
 import { useThemeColors } from '../../../context/ThemeContext';
@@ -24,6 +27,11 @@ import { SectionHeader } from '../../../components/ui/AppCard';
 import { ManagerApprovalCategory, ManagerApprovalItem, ManagerApprovalStatus } from '../../../types';
 import { RADIUS, TABULAR_NUMS } from '../../../theme/tokens';
 import { triggerLightHaptic, triggerSuccessHaptic, triggerErrorHaptic } from '../../../utils/haptics';
+import {
+  PdfExportAction,
+  parseStructuredSubtitle,
+  exportLoanApplicationPdf,
+} from '../../../utils/statementPdf';
 import { useManagerDashboard } from '../ManagerDashboardContext';
 
 type FilterType = 'ALL' | ManagerApprovalCategory;
@@ -36,6 +44,50 @@ export const ManagerApprovalsTab: React.FC = () => {
 
   const [categoryFilter, setCategoryFilter] = useState<FilterType>('ALL');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [pdfBusyKey, setPdfBusyKey] = useState<string | null>(null);
+
+  const getMergedDetails = (item: ManagerApprovalItem): { label: string; value: string }[] => {
+    const existing = Array.isArray(item.details) ? item.details : [];
+    const parsed = parseStructuredSubtitle(item.subtitle);
+    if (parsed.length === 0) return existing;
+    const seen = new Set(existing.map((d) => d.label.trim().toLowerCase()));
+    return [...existing, ...parsed.filter((d) => !seen.has(d.label.trim().toLowerCase()))];
+  };
+
+  const handleExportApprovalPdf = async (item: ManagerApprovalItem, action: PdfExportAction) => {
+    const key = `${item.id}_${action}`;
+    if (pdfBusyKey) return;
+    triggerLightHaptic();
+    setPdfBusyKey(key);
+    try {
+      const mergedDetails = getMergedDetails(item);
+      const cifRow = mergedDetails.find((d) => d.label.toLowerCase().includes('cif'));
+      const mobRow = mergedDetails.find((d) => d.label.includes('मोबाईल') || d.label.toLowerCase().includes('mobile'));
+      const refRow = mergedDetails.find((d) => d.label.includes('संदर्भ') || d.label.toLowerCase().includes('ref'));
+
+      await exportLoanApplicationPdf(
+        {
+          referenceNo: refRow?.value || item.id,
+          createdAt: item.requestedAt,
+          status: item.status,
+          title: item.title,
+          amount: item.amount,
+          customerName: item.requestedBy.replace(/\s*\(खातेदार\)\s*/g, '').trim() || item.title,
+          cifNo: cifRow?.value,
+          mobileNo: mobRow?.value,
+          branchName: item.branchName,
+          details: mergedDetails.length > 0 ? mergedDetails : [{ label: 'तपशील', value: item.subtitle || '-' }],
+        },
+        action
+      );
+      triggerSuccessHaptic();
+    } catch (err: any) {
+      triggerErrorHaptic();
+      showToast(err?.message || 'कर्ज अर्ज PDF तयार करताना अडचण आली.', 'error', 'PDF त्रुटी');
+    } finally {
+      setPdfBusyKey(null);
+    }
+  };
 
   const approvals = data?.approvals || [];
 
@@ -194,7 +246,9 @@ export const ManagerApprovalsTab: React.FC = () => {
               <View style={styles.titleAmountRow}>
                 <View style={{ flex: 1 }}>
                   <Text style={[styles.itemTitle, { color: colors.text }]}>{item.title}</Text>
-                  <Text style={{ fontSize: 11.5, color: colors.textMuted, marginTop: 2 }}>{item.subtitle}</Text>
+                  {parseStructuredSubtitle(item.subtitle).length === 0 && (
+                    <Text style={{ fontSize: 11.5, color: colors.textMuted, marginTop: 2 }}>{item.subtitle}</Text>
+                  )}
                 </View>
                 <Text style={[styles.itemAmount, TABULAR_NUMS, { color: colors.primaryDark }]}>
                   ₹{item.amount.toLocaleString('en-IN')}
@@ -202,15 +256,44 @@ export const ManagerApprovalsTab: React.FC = () => {
               </View>
 
               <View style={[styles.detailGrid, { backgroundColor: colors.surfaceMuted, borderColor: colors.border }]}>
-                {item.details.map((d, idx) => (
+                {getMergedDetails(item).map((d, idx) => (
                   <View key={idx} style={styles.detailCell}>
-                    <Text style={{ fontSize: 10.5, color: colors.textMuted, fontWeight: '600' }}>{d.label}</Text>
-                    <Text style={{ fontSize: 12, color: colors.text, fontWeight: '700', marginTop: 1 }} numberOfLines={1}>
+                    <Text style={{ fontSize: 10.2, color: colors.textMuted, fontWeight: '600' }}>{d.label}</Text>
+                    <Text style={{ fontSize: 11.8, color: colors.text, fontWeight: '700', marginTop: 1 }} numberOfLines={2}>
                       {d.value}
                     </Text>
                   </View>
                 ))}
               </View>
+
+              {item.category === 'LOAN_APP' && (
+                <View style={styles.pdfBtnRow}>
+                  <TouchableOpacity
+                    style={[styles.pdfBtn, { backgroundColor: colors.infoBg, borderColor: colors.border }]}
+                    onPress={() => handleExportApprovalPdf(item, 'SHARE')}
+                    disabled={!!pdfBusyKey}
+                  >
+                    {pdfBusyKey === `${item.id}_SHARE` ? (
+                      <ActivityIndicator size="small" color={colors.primaryDark} />
+                    ) : (
+                      <FileDown size={13} color={colors.primaryDark} />
+                    )}
+                    <Text style={{ fontSize: 11.5, fontWeight: '800', color: colors.primaryDark }}>कर्ज अर्ज PDF शेअर</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.pdfBtn, { backgroundColor: colors.surfaceMuted, borderColor: colors.border, flex: 0.7 }]}
+                    onPress={() => handleExportApprovalPdf(item, 'PRINT')}
+                    disabled={!!pdfBusyKey}
+                  >
+                    {pdfBusyKey === `${item.id}_PRINT` ? (
+                      <ActivityIndicator size="small" color={colors.textSecondary} />
+                    ) : (
+                      <Printer size={13} color={colors.textSecondary} />
+                    )}
+                    <Text style={{ fontSize: 11.5, fontWeight: '800', color: colors.textSecondary }}>प्रिंट</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
 
               <Text style={{ fontSize: 11, color: colors.textSecondary, fontWeight: '600', marginBottom: 10 }}>
                 पाठवणारा: {item.requestedBy} • {item.branchName}
@@ -365,6 +448,21 @@ const styles = StyleSheet.create({
   },
   detailCell: {
     width: '47%',
+  },
+  pdfBtnRow: {
+    flexDirection: 'row',
+    gap: 7,
+    marginBottom: 8,
+  },
+  pdfBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 8,
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
   },
   actionRow: {
     flexDirection: 'row',

@@ -11,9 +11,24 @@ import {
   ManagerBranchId, ManagerCommandPayload, ManagerApprovalItem, ManagerApprovalStatus,
   ManagerAgentControlItem, ManagerEodChecklistItem,
   CustomerFullPortalPayload, CustomerServiceRequest, CustomerServiceRequestType,
-  CustomerLoanEmiItem, CustomerRecentActivityItem
+  CustomerLoanEmiItem, CustomerRecentActivityItem, AgentPickupRequest, LoanApplicationData
 } from '../types';
-import { apiClient, setInMemoryAuthToken, registerUnauthorizedHandler } from '../config';
+import {
+  apiClient,
+  CONFIG,
+  CURRENT_SANSTHA,
+  IS_SALES_DEMO_BUILD,
+  IS_LIVE_ONLY_BUILD,
+  SANSTHA_REGISTRY,
+  SansthaKey,
+  getDefaultSansthaName,
+  setRuntimeSanstha,
+  setRuntimeSansthaName,
+  setInMemoryAuthToken,
+  registerUnauthorizedHandler,
+} from '../config';
+import { calculateLoanPaymentSplit, inferLoanCalculationMethod } from '../utils/loanCalculator';
+import { parseStructuredSubtitle } from '../utils/statementPdf';
 import {
   DEMO_USERS,
   DEMO_AGENTS,
@@ -50,6 +65,11 @@ const EMPTY_USER: User = {
 interface AuthContextType {
   isAuthenticated: boolean;
   isDemoMode: boolean;
+  sansthaName: string;
+  selectedSanstha: SansthaKey;
+  selectSanstha: (key: SansthaKey) => Promise<void>;
+  setDemoSansthaName: (name: string) => Promise<void>;
+  resetDemoData: () => void;
   currentRole: UserRole;
   currentUser: User;
   login: (username?: string, password?: string, role?: UserRole, credential?: any) => Promise<void>;
@@ -63,6 +83,13 @@ interface AuthContextType {
   managerApprovals: ManagerApprovalItem[];
   managerAgents: ManagerAgentControlItem[];
   customerServiceRequests: CustomerServiceRequest[];
+  agentPickupRequests: AgentPickupRequest[];
+  fetchAgentPickupRequests: (agentIdInput?: string | number) => Promise<AgentPickupRequest[]>;
+  updatePickupRequestStatus: (
+    requestId: string,
+    status: 'COMPLETED' | 'REJECTED',
+    remarks?: string
+  ) => Promise<void>;
   fetchManagerCommandData: (branchId?: ManagerBranchId) => Promise<ManagerCommandPayload>;
   updateManagerApproval: (id: string, status: ManagerApprovalStatus, remarks?: string) => Promise<void>;
   toggleManagerAgentLock: (agentId: string) => Promise<void>;
@@ -75,6 +102,7 @@ interface AuthContextType {
     amount?: number;
     preferredSlot?: string;
     details?: { label: string; value: string }[];
+    loanApplication?: LoanApplicationData;
   }) => Promise<CustomerServiceRequest>;
   fetchCustomerLoanSchedule: (loanAccountId: number) => Promise<CustomerLoanEmiItem[]>;
   changeCustomerMpin: (oldPin: string, newPin: string) => Promise<{ success: boolean; message: string }>;
@@ -98,6 +126,8 @@ interface AuthContextType {
   fetchPigmySchemes: () => Promise<PigmyScheme[]>;
   fetchDropdowns: () => Promise<DropdownOptions>;
   bulkSyncCollections: (items?: any[]) => Promise<any>;
+  retryFailedCollection: (recordId: string) => Promise<any>;
+  discardFailedCollection: (recordId: string) => Promise<void>;
   getPassbookStatement: (accountId: string, fromDate?: string, toDate?: string) => PassbookStatement;
   fetchPassbookStatement: (accountId: string, fromDate?: string, toDate?: string) => Promise<PassbookStatement>;
   getCollectionReport: (fromDate: string, toDate: string) => CollectionReport;
@@ -160,6 +190,7 @@ interface AuthContextType {
     accountNo: string;
     oldAccountNo?: string;
     customerName: string;
+    customerPhone?: string;
     amount: number;
     paymentMode: 'CASH' | 'UPI' | 'BANK_TRANSFER';
     remarks?: string;
@@ -176,11 +207,30 @@ const parsePositiveId = (value?: string | number | null): number | null => {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 };
 
+const isTimestampToday = (ts?: string, iso?: string): boolean => {
+  const now = new Date();
+  const d = now.getDate();
+  const m = now.getMonth() + 1;
+  const y = now.getFullYear();
+  const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
+  const isoToday = `${y}-${pad(m)}-${pad(d)}`;
+  if (iso && String(iso).startsWith(isoToday)) return true;
+  if (!ts) return false;
+  return (
+    ts.startsWith(now.toLocaleDateString()) ||
+    ts.includes(`${d}/${m}/${y}`) ||
+    ts.includes(`${pad(d)}/${pad(m)}/${y}`) ||
+    ts.includes(isoToday)
+  );
+};
+
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [isDemoMode, setIsDemoMode] = useState(false);
+  const [isDemoMode, setIsDemoMode] = useState(IS_SALES_DEMO_BUILD);
+  const [selectedSanstha, setSelectedSansthaState] = useState<SansthaKey>(CURRENT_SANSTHA);
+  const [sansthaName, setSansthaNameState] = useState<string>(CONFIG.SANSTHA_NAME);
   const [currentRole, setCurrentRole] = useState<UserRole>('AGENT');
   const [currentUser, setCurrentUser] = useState<User>(EMPTY_USER);
   const [accounts, setAccounts] = useState<PigmiAccount[]>([]);
@@ -211,8 +261,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     deepClone(DEMO_MANAGER_AGENTS)
   );
   const [managerRemittedCashByBranch, setManagerRemittedCashByBranch] = useState<Record<number, number>>({});
+  const buildInitialDemoPickups = (): AgentPickupRequest[] =>
+    DEMO_CUSTOMER_SERVICE_REQUESTS.filter((r) => r.type === 'DOORSTEP_PICKUP').map((r) => ({
+      id: `pck_${r.id}`,
+      referenceNo: r.referenceNo,
+      customerId: DEMO_CUSTOMER_PROFILE.customerId,
+      customerName: DEMO_CUSTOMER_PROFILE.customerName,
+      customerPhone: DEMO_CUSTOMER_PROFILE.mobileNo,
+      customerAddress: DEMO_CUSTOMER_PROFILE.address,
+      accountNo: DEMO_CUSTOMER_PORTAL_DATA.accounts.pigmyAccounts[0]?.accountNo || '',
+      title: r.title,
+      subtitle: r.subtitle,
+      amount: r.amount,
+      preferredSlot: r.preferredSlot,
+      createdAt: r.createdAt,
+      status: r.status,
+      assignedAgentId: 'agt_2',
+      assignedAgentName: DEMO_CUSTOMER_PROFILE.assignedAgentName,
+      linkedCustomerRequestId: r.id,
+    }));
+
   const [customerServiceRequests, setCustomerServiceRequests] = useState<CustomerServiceRequest[]>(() =>
     deepClone(DEMO_CUSTOMER_SERVICE_REQUESTS)
+  );
+  const [agentPickupRequests, setAgentPickupRequests] = useState<AgentPickupRequest[]>(() =>
+    buildInitialDemoPickups()
   );
 
   const ensureDemoStoreInitialized = (forceReset = false) => {
@@ -229,6 +302,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setManagerAgents(deepClone(DEMO_MANAGER_AGENTS));
     setManagerRemittedCashByBranch({});
     setCustomerServiceRequests(deepClone(DEMO_CUSTOMER_SERVICE_REQUESTS));
+    setAgentPickupRequests(buildInitialDemoPickups());
     setServerLockStatus(null);
     setServerDashboardSummary(null);
   };
@@ -269,16 +343,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const fetchAndReconcileTodaysCollections = async (agentIdInput: string | number): Promise<CollectionRecord[]> => {
     const rawAgentId = agentIdInput.toString().replace('agt_', '');
     
-    // 1. Read phone memory (both historical synced and offline pending)
+    // 1. Read phone memory (today's history, offline pending, and failed queue)
     let localHistory: CollectionRecord[] = [];
     let localPending: CollectionRecord[] = [];
+    let localFailed: CollectionRecord[] = [];
     try {
       const historyRaw = await AsyncStorage.getItem('TODAYS_COLLECTIONS_HISTORY');
       const pendingRaw = await AsyncStorage.getItem('PENDING_COLLECTIONS');
-      if (historyRaw) localHistory = JSON.parse(historyRaw);
+      const failedRaw = await AsyncStorage.getItem('FAILED_COLLECTIONS');
+      if (historyRaw) {
+        const parsedHist: CollectionRecord[] = JSON.parse(historyRaw);
+        localHistory = parsedHist.filter((h) => isTimestampToday(h.timestamp, h.collectionTimestamp));
+      }
       if (pendingRaw) localPending = JSON.parse(pendingRaw);
+      if (failedRaw) localFailed = JSON.parse(failedRaw);
     } catch (e) {
       console.warn('Error reading local collections from memory:', e);
+    }
+
+    const localMetaByKey = new Map<string, CollectionRecord>();
+    for (const rec of [...localHistory, ...localPending]) {
+      const k1 = (rec.receiptNo || '').trim().toUpperCase();
+      const k2 = (rec.syncReferenceId || '').trim().toUpperCase();
+      if (k1) localMetaByKey.set(k1, rec);
+      if (k2) localMetaByKey.set(k2, rec);
     }
 
     // 2. Fetch today's collections from Server API
@@ -302,26 +390,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             (c.accountNo && a.accountNumber === c.accountNo) ||
             (c.accountNo && a.oldAccountNo === c.accountNo)
           );
-          const effectiveAccId = targetAcc?.id || (rawAccId ? `acc_${rawAccId}` : 'acc_12');
+          const effectiveAccId = targetAcc?.id || (rawAccId ? `acc_${rawAccId}` : '');
+          const existingLocal = localMetaByKey.get(recNo.trim().toUpperCase());
+          const rawProd = String(c.productType || c.ProductType || existingLocal?.productType || 'PIGMY').toUpperCase();
+          const resolvedProd: ProductType =
+            rawProd === 'LOAN' || rawProd === 'SAVING' || rawProd === 'RD' ? rawProd : 'PIGMY';
+          const rawPay = String(c.paymentMode || c.PaymentMode || existingLocal?.paymentMode || 'CASH').toUpperCase();
+          const resolvedPay: 'CASH' | 'UPI' | 'BANK_TRANSFER' =
+            rawPay === 'UPI' ? 'UPI' : rawPay === 'BANK_TRANSFER' ? 'BANK_TRANSFER' : 'CASH';
+
           return {
             id: `srv_${c.collectionId || recNo}`,
             transactionId: `srv_txn_${c.collectionId || recNo}`,
             syncReferenceId: recNo,
             receiptNo: recNo,
             accountId: effectiveAccId,
-            accountNumber: c.accountNo || c.AccountNo || targetAcc?.accountNumber || '',
-            oldAccountNo: targetAcc?.oldAccountNo || c.oldAccountNo || '',
-            customerName: c.customerName || c.CustomerName || c.memberName || targetAcc?.customerName || '',
+            accountNumber: c.accountNo || c.AccountNo || targetAcc?.accountNumber || existingLocal?.accountNumber || '',
+            oldAccountNo: targetAcc?.oldAccountNo || c.oldAccountNo || existingLocal?.oldAccountNo || '',
+            customerName: c.customerName || c.CustomerName || c.memberName || targetAcc?.customerName || existingLocal?.customerName || '',
+            customerPhone: targetAcc?.customerPhone || c.mobileNo || existingLocal?.customerPhone || '',
             agentId: `agt_${rawAgentId}`,
             agentName: currentUser.name || 'Agent',
             amount: Number(c.amount || c.CollectionAmount || 0),
-            productType: 'PIGMY' as ProductType,
-            productTitle: 'पिग्मी ठेव',
-            paymentMode: 'CASH' as const,
+            productType: resolvedProd,
+            productTitle: existingLocal?.productTitle || (resolvedProd === 'LOAN' ? 'कर्ज हप्ता' : resolvedProd === 'SAVING' ? 'बचत ठेव' : resolvedProd === 'RD' ? 'आरडी हप्ता' : 'पिग्मी ठेव'),
+            paymentMode: resolvedPay,
             timestamp: dateStr,
+            collectionTimestamp: !isNaN(recDate.getTime()) ? recDate.toISOString() : undefined,
             status: 'VERIFIED' as const,
             syncStatus: 'SYNCED' as const,
-            notes: 'सर्व्हरवरील अधिकृत संकलन'
+            notes: existingLocal?.notes || 'सर्व्हरवरील अधिकृत संकलन'
           };
         });
       }
@@ -351,7 +449,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       await AsyncStorage.setItem('PENDING_COLLECTIONS', JSON.stringify(remainingPending)).catch(() => {});
     }
 
-    // Merge: Server collections (guaranteed SYNCED) + Local Pending (offline SYNC_PENDING) + Local History
+    // Merge: Server collections (guaranteed SYNCED) + Local Pending + Local Failed + Today's Local History
     const seenMap = new Map<string, CollectionRecord>();
 
     for (const sc of serverCollections) {
@@ -366,6 +464,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     }
 
+    for (const fc of localFailed) {
+      const key = (fc.receiptNo || fc.syncReferenceId || fc.id).trim().toUpperCase();
+      if (!seenMap.has(key)) {
+        seenMap.set(key, { ...fc, syncStatus: 'SYNC_FAILED' });
+      }
+    }
+
     for (const hc of localHistory) {
       const key = (hc.receiptNo || hc.syncReferenceId || hc.id).trim().toUpperCase();
       if (!seenMap.has(key)) {
@@ -376,10 +481,87 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const mergedCollections = Array.from(seenMap.values());
 
     setCollections(mergedCollections);
-    await AsyncStorage.setItem('TODAYS_COLLECTIONS_HISTORY', JSON.stringify(mergedCollections)).catch(() => {});
+    const todaysOnly = mergedCollections.filter((c) => isTimestampToday(c.timestamp, c.collectionTimestamp));
+    await AsyncStorage.setItem('TODAYS_COLLECTIONS_HISTORY', JSON.stringify(todaysOnly)).catch(() => {});
 
     return mergedCollections;
   };
+  const fetchAgentPickupRequests = async (agentIdInput?: string | number): Promise<AgentPickupRequest[]> => {
+    if (isDemoMode) {
+      return agentPickupRequests;
+    }
+    const rawId = parsePositiveId(agentIdInput ?? currentUser.agentId ?? (await AsyncStorage.getItem('AGENT_ID')));
+    if (!rawId) return [];
+    try {
+      const res = await apiClient.get('/api/PigmyApp/pickup-requests', {
+        params: { agentId: rawId },
+      });
+      const list = Array.isArray(res.data) ? res.data : (res.data?.items || res.data?.data || []);
+      const mapped: AgentPickupRequest[] = list.map((item: any, idx: number) => ({
+        id: String(item.id ?? item.requestId ?? `live_pck_${idx}`),
+        referenceNo: item.referenceNo || `REQ-${item.id ?? idx}`,
+        customerId: item.customerId,
+        customerName: item.customerName || item.memberName || 'खातेदार',
+        customerPhone: item.customerPhone || item.mobileNo || '',
+        customerAddress: item.customerAddress || item.address || '',
+        accountNo: item.accountNo || '',
+        title: item.title || 'एजंट घरी बोलवा',
+        subtitle: item.subtitle || '',
+        amount: item.amount !== undefined && item.amount !== null ? Number(item.amount) : undefined,
+        preferredSlot: item.preferredSlot || '',
+        createdAt: item.createdAt || '',
+        status:
+          item.status === 'COMPLETED' || item.status === 'REJECTED' || item.status === 'ASSIGNED'
+            ? item.status
+            : 'PENDING',
+        assignedAgentId: item.assignedAgentId ?? `agt_${rawId}`,
+        assignedAgentName: item.assignedAgentName || currentUser.name,
+        linkedCustomerRequestId: item.id ? String(item.id) : undefined,
+      }));
+      setAgentPickupRequests(mapped);
+      return mapped;
+    } catch (err: any) {
+      if (err?.response?.status !== 404) {
+        console.warn('Failed to fetch agent pickup requests:', err?.message);
+      }
+      return [];
+    }
+  };
+
+  const updatePickupRequestStatus = async (
+    requestId: string,
+    status: 'COMPLETED' | 'REJECTED',
+    remarks?: string
+  ) => {
+    if (!isDemoMode) {
+      const numericId = parsePositiveId(requestId);
+      if (!numericId) {
+        throw new Error('वैध पिकअप विनंती आयडी आढळला नाही.');
+      }
+      try {
+        await apiClient.post(`/api/PigmyApp/pickup-requests/${numericId}/status`, {
+          status,
+          remarks: remarks || undefined,
+        });
+      } catch (err: any) {
+        const msg = err?.response?.data?.message || err?.message || 'पिकअप विनंती अपडेट करताना त्रुटी आली.';
+        throw new Error(msg);
+      }
+    }
+
+    const target = agentPickupRequests.find((p) => p.id === requestId);
+    setAgentPickupRequests((prev) =>
+      prev.map((p) => (p.id === requestId ? { ...p, status } : p))
+    );
+    if (target?.linkedCustomerRequestId) {
+      setCustomerServiceRequests((prev) =>
+        prev.map((req) =>
+          req.id === target.linkedCustomerRequestId ? { ...req, status } : req
+        )
+      );
+    }
+  };
+
   const refreshAgentData = async () => {
     if (isDemoMode) return;
     const resolvedAgentId = parsePositiveId(currentUser.agentId || (await AsyncStorage.getItem('AGENT_ID')));
@@ -392,7 +574,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         fetchAgentCustomers(rawAgentId),
         fetchLockStatus(rawAgentId),
         fetchDashboardSummary(rawAgentId),
-        fetchAndReconcileTodaysCollections(rawAgentId)
+        fetchAndReconcileTodaysCollections(rawAgentId),
+        fetchAgentPickupRequests(rawAgentId),
       ]);
     } catch (e) {
       console.error('Error refreshing agent data', e);
@@ -542,7 +725,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const bootstrapAsync = async () => {
       try {
         await AsyncStorage.removeItem('AUTH_TOKEN');
-        const savedDemoMode = await AsyncStorage.getItem('DEMO_MODE');
+        if (IS_SALES_DEMO_BUILD) {
+          const savedCustomSanstha = await AsyncStorage.getItem('DEMO_SANSTHA_NAME');
+          if (savedCustomSanstha && savedCustomSanstha.trim()) {
+            setRuntimeSansthaName(savedCustomSanstha);
+            setSansthaNameState(savedCustomSanstha.trim());
+          }
+        } else {
+          const savedSansthaKey = (await AsyncStorage.getItem('SELECTED_SANSTHA')) as SansthaKey | null;
+          if (savedSansthaKey && SANSTHA_REGISTRY[savedSansthaKey]) {
+            setRuntimeSanstha(savedSansthaKey);
+            setSelectedSansthaState(savedSansthaKey);
+            setSansthaNameState(SANSTHA_REGISTRY[savedSansthaKey].name);
+          }
+          if (IS_LIVE_ONLY_BUILD) {
+            await AsyncStorage.removeItem('DEMO_MODE').catch(() => {});
+          }
+        }
+        const savedDemoMode = IS_LIVE_ONLY_BUILD ? null : await AsyncStorage.getItem('DEMO_MODE');
         const savedRole = (await AsyncStorage.getItem('CURRENT_ROLE')) as UserRole | null;
         if (savedDemoMode === 'true') {
           const demoRole: UserRole =
@@ -552,6 +752,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setCurrentRole(demoRole);
           setCurrentUser(DEMO_USERS[demoRole]);
           setIsAuthenticated(true);
+          return;
+        }
+        if (IS_SALES_DEMO_BUILD) {
           return;
         }
         let credentials: any = false;
@@ -593,6 +796,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 fetchLockStatus(savedAgentId),
                 fetchDashboardSummary(savedAgentId),
                 fetchAndReconcileTodaysCollections(savedAgentId),
+                fetchAgentPickupRequests(savedAgentId),
               ]);
               fetchAgentProfile(savedAgentId).then(profile => {
                 if (profile) {
@@ -600,7 +804,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     ...prev,
                     name: profile.agentName || prev.name,
                     phone: profile.mobileNo || profile.phone || prev.phone,
-                    limit: profile.limit || profile.dailyLimit,
+                    limit: profile.limit || profile.dailyLimit || prev.limit,
+                    branchId: Number(profile.branchID ?? profile.branchId ?? prev.branchId ?? 0) || prev.branchId,
+                    branchName: profile.branchName || prev.branchName,
                     username: profile.userName || prev.username,
                     agentId: `agt_${savedAgentId}`,
                   }));
@@ -619,10 +825,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if ((await AsyncStorage.getItem('DEMO_MODE')) === 'true') return;
         const historyRaw = await AsyncStorage.getItem('TODAYS_COLLECTIONS_HISTORY');
         const pendingRaw = await AsyncStorage.getItem('PENDING_COLLECTIONS');
+        const failedRaw = await AsyncStorage.getItem('FAILED_COLLECTIONS');
         let queue: CollectionRecord[] = [];
         
-        if (historyRaw) queue = [...queue, ...JSON.parse(historyRaw)];
+        if (historyRaw) {
+          const hist: CollectionRecord[] = JSON.parse(historyRaw);
+          queue = [...queue, ...hist.filter((h) => isTimestampToday(h.timestamp, h.collectionTimestamp))];
+        }
         if (pendingRaw) queue = [...queue, ...JSON.parse(pendingRaw)];
+        if (failedRaw) {
+          const failedList: CollectionRecord[] = JSON.parse(failedRaw);
+          queue = [...queue, ...failedList.map((f) => ({ ...f, syncStatus: 'SYNC_FAILED' as const }))];
+        }
         
         if (queue.length > 0) {
           // Internal deduplication by unique key (receiptNo or id or syncReferenceId)
@@ -699,6 +913,33 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       newPin: newPin.trim(),
     });
     await establishCustomerSession(res.data, mobileNo.trim());
+  };
+
+  const selectSanstha = async (key: SansthaKey) => {
+    if (!SANSTHA_REGISTRY[key]) return;
+    setRuntimeSanstha(key);
+    setSelectedSansthaState(key);
+    setSansthaNameState(SANSTHA_REGISTRY[key].name);
+    await AsyncStorage.setItem('SELECTED_SANSTHA', key).catch(() => {});
+  };
+
+  const setDemoSansthaName = async (name: string) => {
+    const cleaned = (name || '').trim();
+    const resolved = cleaned.length > 0 ? cleaned : getDefaultSansthaName();
+    setRuntimeSansthaName(resolved);
+    setSansthaNameState(resolved);
+    if (cleaned.length > 0) {
+      await AsyncStorage.setItem('DEMO_SANSTHA_NAME', cleaned).catch(() => {});
+    } else {
+      await AsyncStorage.removeItem('DEMO_SANSTHA_NAME').catch(() => {});
+    }
+  };
+
+  const resetDemoData = () => {
+    if (!isDemoMode) return;
+    ensureDemoStoreInitialized(true);
+    setLastCreatedReceipt(null);
+    setCurrentUser(DEMO_USERS[currentRole]);
   };
 
   const loginDemo = async (role: UserRole, _customIdentifier?: string) => {
@@ -789,6 +1030,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         phone: agentDetails?.mobileNo || agentDetails?.phone || response.data?.mobileNo || response.data?.phone || '',
         role: 'AGENT',
         agentId: `agt_${rawAgentId}`,
+        branchId: Number(agentDetails?.branchID ?? agentDetails?.branchId ?? response.data?.branchID ?? response.data?.branchId ?? 0) || undefined,
+        branchName: agentDetails?.branchName || response.data?.branchName || undefined,
         limit: agentDetails?.limit || agentDetails?.dailyLimit || response.data?.limit,
         username: agentDetails?.userName || response.data?.username || cleanUsername,
       };
@@ -804,6 +1047,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         fetchLockStatus(rawAgentId),
         fetchDashboardSummary(rawAgentId),
         fetchAndReconcileTodaysCollections(rawAgentId),
+        fetchAgentPickupRequests(rawAgentId),
       ]);
       return;
     }
@@ -845,9 +1089,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       'CURRENT_USER',
       'CACHED_DASHBOARD_SUMMARY',
       'PENDING_COLLECTIONS',
+      'FAILED_COLLECTIONS',
       'TODAYS_COLLECTIONS_HISTORY',
       'OFFLINE_ACCOUNTS',
-      'OFFLINE_CUSTOMERS'
+      'OFFLINE_CUSTOMERS',
+      'OFFLINE_DOORSTEP_PROFILES'
     ]);
     demoInitializedRef.current = false;
     setIsDemoMode(false);
@@ -864,6 +1110,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setManagerAgents(deepClone(DEMO_MANAGER_AGENTS));
     setManagerRemittedCashByBranch({});
     setCustomerServiceRequests(deepClone(DEMO_CUSTOMER_SERVICE_REQUESTS));
+    setAgentPickupRequests(buildInitialDemoPickups());
     setServerDashboardSummary(null);
     setServerLockStatus(null);
     setCurrentUser(EMPTY_USER);
@@ -949,6 +1196,35 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
       setCollections((prev) => [syncedRecord, ...prev]);
       setLastCreatedReceipt(syncedRecord);
+
+      // Auto-complete any pending Doorstep Pickup request for this customer in Demo Mode
+      const normName = (syncedRecord.customerName || '').trim().toLowerCase();
+      const normAcc = (syncedRecord.accountNumber || '').replace(/\s+/g, '').toLowerCase();
+      const matchedReqIds = agentPickupRequests
+        .filter((p) => {
+          if (p.status !== 'PENDING' && p.status !== 'ASSIGNED') return false;
+          const pAcc = (p.accountNo || '').replace(/\s+/g, '').toLowerCase();
+          const pName = (p.customerName || '').trim().toLowerCase();
+          return (normAcc && pAcc && pAcc === normAcc) || (normName && pName === normName);
+        })
+        .map((p) => p.linkedCustomerRequestId)
+        .filter((x): x is string => Boolean(x));
+
+      if (matchedReqIds.length > 0) {
+        setAgentPickupRequests((prev) =>
+          prev.map((p) =>
+            p.linkedCustomerRequestId && matchedReqIds.includes(p.linkedCustomerRequestId)
+              ? { ...p, status: 'COMPLETED' }
+              : p
+          )
+        );
+        setCustomerServiceRequests((prev) =>
+          prev.map((req) =>
+            matchedReqIds.includes(req.id) ? { ...req, status: 'COMPLETED' } : req
+          )
+        );
+      }
+
       return syncedRecord;
     }
 
@@ -982,6 +1258,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       });
 
       fetchDashboardSummary(rawAgentId).catch(() => {});
+      fetchLockStatus(rawAgentId).catch(() => {});
       
       // If success, update local status to SYNCED
       setCollections((prev) => prev.map(c => c.id === newRecord.id ? { ...c, syncStatus: 'SYNCED' } : c));
@@ -994,8 +1271,60 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       
     } catch (err: any) {
-      console.warn('Network error or API failed, keeping as SYNC_PENDING. Will sync later.', err.message);
-      // We don't throw an error here anymore! The UI is already updated optimistically.
+      if (err?.response) {
+        // Explicit server rejection (4xx/5xx): rollback optimistic state and surface error instead of hiding offline
+        const pendingRaw2 = await AsyncStorage.getItem('PENDING_COLLECTIONS');
+        if (pendingRaw2) {
+          const pendingQueue2 = JSON.parse(pendingRaw2).filter((c: CollectionRecord) => c.id !== newRecord.id);
+          await AsyncStorage.setItem('PENDING_COLLECTIONS', JSON.stringify(pendingQueue2));
+        }
+        setCollections((prev) => prev.filter((c) => c.id !== newRecord.id));
+        setLastCreatedReceipt((prev) => (prev?.id === newRecord.id ? null : prev));
+        setAccounts((prevAccounts) =>
+          prevAccounts.map((acc) =>
+            acc.id === accountId
+              ? {
+                  ...acc,
+                  currentBalance: Math.max(0, acc.currentBalance - amount),
+                  totalCollected: Math.max(0, acc.totalCollected - amount),
+                }
+              : acc
+          )
+        );
+        setAgents((prevAgents) =>
+          prevAgents.map((agt) =>
+            agt.id === agentId
+              ? { ...agt, todayCollectedAmount: Math.max(0, agt.todayCollectedAmount - amount) }
+              : agt
+          )
+        );
+        const status = err.response.status;
+        const data = err.response.data;
+        const serverMsg =
+          (typeof data === 'string' && data.trim()) ||
+          (data?.message ? String(data.message) : '') ||
+          (data?.title ? String(data.title) : '') ||
+          (status === 403
+            ? 'वसुलीची परवानगी नाही किंवा एजंट खाते लॉक आहे.'
+            : `सर्व्हर त्रुटी (HTTP ${status}) — पावती सेव्ह झाली नाही.`);
+        if (
+          status === 403 ||
+          data?.status === 'LOCKED' ||
+          serverMsg.includes('लॉक') ||
+          serverMsg.toLowerCase().includes('locked')
+        ) {
+          setServerLockStatus({
+            agentId: rawAgentId,
+            collect_Pigmi: 0,
+            is_pending: 1,
+            status: 'LOCKED',
+            message: serverMsg,
+            previousDaysCollectionDetails: [],
+          });
+        }
+        throw new Error(serverMsg);
+      }
+      console.warn('Network error (offline), keeping as SYNC_PENDING. Will sync later.', err?.message);
     }
 
     return newRecord;
@@ -1108,12 +1437,33 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 });
               }
             }
+            // Cache profile locally so offline agents can still view Loan/Saving/RD accounts
+            try {
+              const cacheRaw = await AsyncStorage.getItem('OFFLINE_DOORSTEP_PROFILES');
+              const cacheMap = cacheRaw ? JSON.parse(cacheRaw) : {};
+              cacheMap[String(cleanCustId)] = res.data;
+              if (res.data.cifNo) cacheMap[`cif_${String(res.data.cifNo).trim().toUpperCase()}`] = res.data;
+              await AsyncStorage.setItem('OFFLINE_DOORSTEP_PROFILES', JSON.stringify(cacheMap));
+            } catch {}
             return res.data;
           }
         }
       }
     } catch (e: any) {
-      console.warn('doorstep-profile API request failed, creating fallback profile', e?.message);
+      console.warn('doorstep-profile API request failed, checking offline cache / fallback profile', e?.message);
+      try {
+        const cacheRaw = await AsyncStorage.getItem('OFFLINE_DOORSTEP_PROFILES');
+        if (cacheRaw) {
+          const cacheMap = JSON.parse(cacheRaw);
+          const cifKey = (targetCustomer?.cifNo || effectiveAcc?.cifNo || '').trim().toUpperCase();
+          const cachedProfile =
+            (cleanCustId && cacheMap[String(cleanCustId)]) ||
+            (cifKey && cacheMap[`cif_${cifKey}`]);
+          if (cachedProfile) {
+            return cachedProfile;
+          }
+        }
+      } catch {}
     }
 
     // 3. Fallback profile: guaranteed to use the correct customer & account
@@ -1163,6 +1513,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     accountNo: string;
     oldAccountNo?: string;
     customerName: string;
+    customerPhone?: string;
     amount: number;
     paymentMode: 'CASH' | 'UPI' | 'BANK_TRANSFER';
     remarks?: string;
@@ -1180,12 +1531,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       accountNo,
       oldAccountNo,
       customerName,
+      customerPhone,
       amount,
       paymentMode,
       remarks,
       latitude,
       longitude
     } = params;
+
+    // Enforce Agent Cash-in-Hand limit for CASH collections (UPI is always allowed)
+    if (paymentMode === 'CASH') {
+      const cashLimit = currentUser.limit || 20000;
+      const curSummary = getDashboardSummary();
+      const curCashInHand = curSummary.pendingCashInHand ?? curSummary.closingBalance ?? 0;
+      if (cashLimit > 0 && curCashInHand + amount > cashLimit) {
+        const remaining = Math.max(0, cashLimit - curCashInHand);
+        throw new Error(
+          `रोख मर्यादा (₹${cashLimit.toLocaleString('en-IN')}) ओलांडत आहे! सध्या रोख शिल्लक मर्यादा ₹${remaining.toLocaleString('en-IN')} उरली आहे. कृपया शाखेत रक्कम जमा करा किंवा UPI मोड निवडा.`
+        );
+      }
+    }
 
     const rawAgentId = parsePositiveId(currentUser.agentId || (await AsyncStorage.getItem('AGENT_ID')));
     const rawAccountId = parsePositiveId(accountId);
@@ -1224,6 +1589,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       accountNumber: accountNo,
       oldAccountNo: oldAccountNo || '',
       customerName,
+      customerPhone: customerPhone || '',
       agentId: currentUser.agentId || `agt_${rawAgentId}`,
       agentName: currentUser.name,
       amount,
@@ -1267,12 +1633,46 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         syncStatus: 'SYNCED',
       };
 
-      const interestPart = productType === 'LOAN' ? Math.round(amount * 0.25) : 0;
-      const principalPart = productType === 'LOAN' ? Math.max(0, amount - interestPart) : 0;
+      // Compute scheme-aware interest & principal split synchronously from current demoProfiles snapshot
+      let matchedDemoLoan: {
+        currentBalance: number;
+        interestRate?: number;
+        penaltyInterestRate?: number;
+        schemeName?: string;
+        calculationMethod?: any;
+      } | null = null;
       if (productType === 'LOAN') {
-        syncedRecord.overdueInterestCollected = 0;
-        syncedRecord.regularInterestCollected = interestPart;
-        syncedRecord.principalCollected = principalPart;
+        for (const prof of Object.values(demoProfiles)) {
+          const lAcc = prof.loanAccounts.find(
+            (a) => String(a.accountId) === String(rawAccountId) || a.accountNo === accountNo
+          );
+          if (lAcc) {
+            matchedDemoLoan = lAcc;
+            break;
+          }
+        }
+      }
+
+      const loanSplit =
+        productType === 'LOAN'
+          ? calculateLoanPaymentSplit({
+              amount,
+              outstandingPrincipal: matchedDemoLoan?.currentBalance ?? amount,
+              annualRate: matchedDemoLoan?.interestRate ?? 13.5,
+              penaltyRate: matchedDemoLoan?.penaltyInterestRate ?? 0,
+              daysSinceLastPaid: 30,
+              method: inferLoanCalculationMethod(
+                matchedDemoLoan?.schemeName,
+                matchedDemoLoan?.calculationMethod
+              ),
+            })
+          : null;
+      const principalPart = loanSplit ? loanSplit.principalCollected : 0;
+      if (loanSplit) {
+        syncedRecord.overdueInterestCollected = loanSplit.overdueInterestCollected;
+        syncedRecord.regularInterestCollected = loanSplit.regularInterestCollected;
+        syncedRecord.principalCollected = loanSplit.principalCollected;
+        syncedRecord.newPrincipalBalance = loanSplit.newPrincipalBalance;
       }
 
       // Compute updated balance synchronously from current demoProfiles snapshot
@@ -1431,6 +1831,35 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       setCollections((prev) => [syncedRecord, ...prev]);
       setLastCreatedReceipt(syncedRecord);
+
+      // Auto-complete any pending Doorstep Pickup request for this customer in Demo Mode
+      const normName = (syncedRecord.customerName || '').trim().toLowerCase();
+      const normAcc = (syncedRecord.accountNumber || '').replace(/\s+/g, '').toLowerCase();
+      const matchedReqIds = agentPickupRequests
+        .filter((p) => {
+          if (p.status !== 'PENDING' && p.status !== 'ASSIGNED') return false;
+          const pAcc = (p.accountNo || '').replace(/\s+/g, '').toLowerCase();
+          const pName = (p.customerName || '').trim().toLowerCase();
+          return (normAcc && pAcc && pAcc === normAcc) || (normName && pName === normName);
+        })
+        .map((p) => p.linkedCustomerRequestId)
+        .filter((x): x is string => Boolean(x));
+
+      if (matchedReqIds.length > 0) {
+        setAgentPickupRequests((prev) =>
+          prev.map((p) =>
+            p.linkedCustomerRequestId && matchedReqIds.includes(p.linkedCustomerRequestId)
+              ? { ...p, status: 'COMPLETED' }
+              : p
+          )
+        );
+        setCustomerServiceRequests((prev) =>
+          prev.map((req) =>
+            matchedReqIds.includes(req.id) ? { ...req, status: 'COMPLETED' } : req
+          )
+        );
+      }
+
       return syncedRecord;
     }
 
@@ -1560,6 +1989,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       fetchDashboardSummary(rawAgentId).catch(() => {});
+      fetchLockStatus(rawAgentId).catch(() => {});
+
+      // Auto-complete matching pending Doorstep Pickup request in Live Mode as well
+      const normNameLive = (customerName || '').trim().toLowerCase();
+      const normAccLive = (accountNo || '').replace(/\s+/g, '').toLowerCase();
+      const matchedLivePickups = agentPickupRequests.filter((p) => {
+        if (p.status !== 'PENDING' && p.status !== 'ASSIGNED') return false;
+        const pAcc = (p.accountNo || '').replace(/\s+/g, '').toLowerCase();
+        const pName = (p.customerName || '').trim().toLowerCase();
+        return (normAccLive && pAcc && pAcc === normAccLive) || (normNameLive && pName === normNameLive);
+      });
+      matchedLivePickups.forEach((p) => {
+        updatePickupRequestStatus(p.id, 'COMPLETED', `पावती क्र. ${newRecord.receiptNo}`).catch(() => {});
+      });
 
     } catch (err: any) {
       if (err?.response) {
@@ -1684,31 +2127,43 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       (!rawId || !c.agentId || c.agentId === `agt_${rawId}` || c.agentId === rawId || c.agentId.replace('agt_', '') === rawId)
     );
     const pendingSum = pendingLocal.reduce((sum, c) => sum + c.amount, 0);
+    const pendingCashSum = pendingLocal
+      .filter((c) => c.paymentMode === 'CASH')
+      .reduce((sum, c) => sum + c.amount, 0);
 
     if (serverDashboardSummary) {
       const opening = serverDashboardSummary.openingBalance || 0;
       const todaysCollection = (serverDashboardSummary.todaysCollection || 0) + pendingSum;
       const todaysRemittance = serverDashboardSummary.todaysRemittance || 0;
+      const baseCashInHand = serverDashboardSummary.pendingCashInHand ?? serverDashboardSummary.closingBalance ?? 0;
+      const cashInHand = Math.max(0, baseCashInHand + pendingCashSum);
       return {
         ...serverDashboardSummary,
         openingBalance: opening,
         todaysCollection,
         totalReceipts: (serverDashboardSummary.totalReceipts || 0) + pendingLocal.length,
-        closingBalance: Math.max(0, opening + todaysCollection - todaysRemittance),
+        closingBalance: cashInHand,
+        pendingCashInHand: cashInHand,
       };
     }
 
     const myCollections = collections.filter(c =>
-      !rawId || !c.agentId || c.agentId === `agt_${rawId}` || c.agentId === rawId || c.agentId.replace('agt_', '') === rawId
+      c.syncStatus !== 'SYNC_FAILED' &&
+      isTimestampToday(c.timestamp, c.collectionTimestamp) &&
+      (!rawId || !c.agentId || c.agentId === `agt_${rawId}` || c.agentId === rawId || c.agentId.replace('agt_', '') === rawId)
     );
     const todaysCollection = myCollections.reduce((sum, c) => sum + c.amount, 0);
+    const cashOnlyCollection = myCollections
+      .filter((c) => c.paymentMode === 'CASH')
+      .reduce((sum, c) => sum + c.amount, 0);
     return {
       date: new Date().toISOString().split('T')[0],
       openingBalance: 0,
       todaysCollection,
       todaysRemittance: 0,
       totalReceipts: myCollections.length,
-      closingBalance: todaysCollection,
+      closingBalance: cashOnlyCollection,
+      pendingCashInHand: cashOnlyCollection,
     };
   };
 
@@ -1856,10 +2311,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         address: (data.address || '').trim(),
         aadhaarNo: (data.aadhaarNo || '').trim(),
         panNo: (data.panNo || '').trim(),
+        nomineeName: (data.nomineeName || '').trim(),
+        nomineeRelation: (data.nomineeRelation || '').trim(),
         oldAccountNo: (data.oldAccountNo || '').trim(),
         OldAccountNo: (data.oldAccountNo || '').trim(),
         pigmySchemeID: data.pigmySchemeID || 1,
-        branchID: data.branchID || 1
+        branchID: data.branchID || currentUser.branchId || 1
       });
       return response.data;
     } catch (err: any) {
@@ -1943,6 +2400,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { success: false, message: 'एजंट आयडी उपलब्ध नाही. कृपया पुन्हा लॉगिन करा.' };
       }
       const syncedIds: string[] = [];
+      const failedMap: { [id: string]: string } = {};
       const updatedReceiptMap: { [id: string]: { receiptNo?: string; newBalance?: number } } = {};
 
       let lastErrorMsg = '';
@@ -2064,49 +2522,83 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               };
             }
           } catch (singleErr: any) {
+            const status = singleErr?.response?.status;
             const sMsg = singleErr?.response?.data?.message || singleErr?.response?.data || singleErr?.message;
-            if (sMsg) lastErrorMsg = typeof sMsg === 'string' ? sMsg : (sMsg.message || JSON.stringify(sMsg));
+            const cleanMsg = sMsg ? (typeof sMsg === 'string' ? sMsg : (sMsg.message || JSON.stringify(sMsg))) : 'सिंक अयशस्वी';
+            if (cleanMsg) lastErrorMsg = cleanMsg;
+            // Isolate permanent 4xx rejections (except 401/403/408/429) so they don't poison the offline queue
+            if (status && status >= 400 && status < 500 && status !== 401 && status !== 403 && status !== 408 && status !== 429) {
+              failedMap[item.id] = cleanMsg;
+            }
             console.warn('Failed to sync item individually:', item.id, singleErr?.message);
           }
         }
       }
 
-      // Update state for all successfully synced items
-      if (syncedIds.length > 0) {
+      const failedIds = Object.keys(failedMap);
+
+      // Update state for all successfully synced and permanently failed items
+      if (syncedIds.length > 0 || failedIds.length > 0) {
         setCollections(prev => prev.map(c => {
           if (syncedIds.includes(c.id)) {
             const updates = updatedReceiptMap[c.id] || {};
             return {
               ...c,
               syncStatus: 'SYNCED',
+              syncError: undefined,
               ...(updates.receiptNo ? { receiptNo: updates.receiptNo } : {}),
               ...(updates.newBalance !== undefined ? { newBalance: updates.newBalance } : {})
+            };
+          }
+          if (failedMap[c.id]) {
+            return {
+              ...c,
+              syncStatus: 'SYNC_FAILED',
+              syncError: failedMap[c.id],
             };
           }
           return c;
         }));
 
-        // Remove synced items from PENDING_COLLECTIONS
-        const remainingQueue = pendingQueue.filter(p => !syncedIds.includes(p.id));
+        // Remove synced & permanently failed items from PENDING_COLLECTIONS
+        const remainingQueue = pendingQueue.filter(p => !syncedIds.includes(p.id) && !failedMap[p.id]);
         if (remainingQueue.length > 0) {
           await AsyncStorage.setItem('PENDING_COLLECTIONS', JSON.stringify(remainingQueue));
         } else {
           await AsyncStorage.removeItem('PENDING_COLLECTIONS');
         }
 
+        // Persist permanently failed items separately for user review (Retry / Discard)
+        if (failedIds.length > 0) {
+          const prevFailedRaw = await AsyncStorage.getItem('FAILED_COLLECTIONS').catch(() => null);
+          const prevFailed: CollectionRecord[] = prevFailedRaw ? JSON.parse(prevFailedRaw) : [];
+          const newlyFailed = pendingQueue
+            .filter(p => Boolean(failedMap[p.id]))
+            .map(p => ({ ...p, syncStatus: 'SYNC_FAILED' as const, syncError: failedMap[p.id] }));
+          const mergedFailed = [
+            ...newlyFailed,
+            ...prevFailed.filter(pf => !failedMap[pf.id]),
+          ];
+          await AsyncStorage.setItem('FAILED_COLLECTIONS', JSON.stringify(mergedFailed)).catch(() => {});
+        }
+
         fetchDashboardSummary(rawAgentId).catch(() => {});
         fetchLockStatus(rawAgentId).catch(() => {});
       }
 
-      if (syncedIds.length === 0 && pendingQueue.length > 0) {
+      if (syncedIds.length === 0 && failedIds.length === 0 && pendingQueue.length > 0) {
         throw new Error(lastErrorMsg || 'सिंक अयशस्वी झाले. सर्व्हरशी संपर्क होऊ शकला नाही किंवा लॉक लागला आहे.');
       }
 
       return {
-        success: true,
+        success: syncedIds.length > 0,
         collect_Pigmi: 1,
-        message: `Successfully synced ${syncedIds.length} of ${pendingQueue.length} items.`,
-        savedCount: syncedIds.length
+        message:
+          failedIds.length > 0
+            ? `${syncedIds.length} पावत्या सिंक झाल्या, ${failedIds.length} पावत्या सर्व्हरने नाकारल्या (तपासा).`
+            : `${syncedIds.length} पैकी ${syncedIds.length} पावत्या यशस्वीरीत्या सिंक झाल्या!`,
+        savedCount: syncedIds.length,
+        failedCount: failedIds.length,
       };
 
     } catch (err: any) {
@@ -2123,8 +2615,69 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const retryFailedCollection = async (recordId: string) => {
+    const failedRaw = await AsyncStorage.getItem('FAILED_COLLECTIONS').catch(() => null);
+    const failedList: CollectionRecord[] = failedRaw ? JSON.parse(failedRaw) : [];
+    const target =
+      failedList.find((c) => c.id === recordId) ||
+      collections.find((c) => c.id === recordId && c.syncStatus === 'SYNC_FAILED');
+    if (!target) {
+      throw new Error('पावती आढळली नाही.');
+    }
+
+    const updatedFailed = failedList.filter((c) => c.id !== recordId);
+    if (updatedFailed.length > 0) {
+      await AsyncStorage.setItem('FAILED_COLLECTIONS', JSON.stringify(updatedFailed));
+    } else {
+      await AsyncStorage.removeItem('FAILED_COLLECTIONS');
+    }
+
+    const pendingRaw = await AsyncStorage.getItem('PENDING_COLLECTIONS').catch(() => null);
+    const pendingList: CollectionRecord[] = pendingRaw ? JSON.parse(pendingRaw) : [];
+    const requeued: CollectionRecord = { ...target, syncStatus: 'SYNC_PENDING', syncError: undefined };
+    const nextPending = [requeued, ...pendingList.filter((c) => c.id !== recordId)];
+    await AsyncStorage.setItem('PENDING_COLLECTIONS', JSON.stringify(nextPending));
+
+    setCollections((prev) =>
+      prev.map((c) => (c.id === recordId ? requeued : c))
+    );
+
+    return bulkSyncCollections();
+  };
+
+  const discardFailedCollection = async (recordId: string) => {
+    const failedRaw = await AsyncStorage.getItem('FAILED_COLLECTIONS').catch(() => null);
+    if (failedRaw) {
+      const failedList: CollectionRecord[] = JSON.parse(failedRaw);
+      const remaining = failedList.filter((c) => c.id !== recordId);
+      if (remaining.length > 0) {
+        await AsyncStorage.setItem('FAILED_COLLECTIONS', JSON.stringify(remaining));
+      } else {
+        await AsyncStorage.removeItem('FAILED_COLLECTIONS');
+      }
+    }
+    setCollections((prev) => prev.filter((c) => c.id !== recordId));
+  };
+
   const getPassbookStatement = (accountId: string, fromDate?: string, toDate?: string): PassbookStatement => {
     const acc = accounts.find(a => a.id === accountId) || accounts[0];
+    const todayIso = new Date().toISOString().split('T')[0];
+    if (!acc) {
+      return {
+        pigmyAccountId: accountId,
+        accountNo: '',
+        memberName: '',
+        agentName: currentUser.name || '',
+        openingDate: todayIso,
+        fromDate: fromDate || todayIso,
+        toDate: toDate || todayIso,
+        openingBalance: 0,
+        totalCredit: 0,
+        closingBalance: 0,
+        currentTotalBalance: 0,
+        transactions: [],
+      };
+    }
     const accCollections = collections.filter(c => c.accountId === accountId);
     
     let runningBalance = 0;
@@ -2732,7 +3285,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setCollections(mappedCols);
         }
         const liveAgents: ManagerAgentControlItem[] = Array.isArray(payload.agents) ? payload.agents : [];
-        const liveApprovals: ManagerApprovalItem[] = Array.isArray(payload.approvals) ? payload.approvals : [];
+        const rawApprovals: ManagerApprovalItem[] = Array.isArray(payload.approvals) ? payload.approvals : [];
+        const liveApprovals: ManagerApprovalItem[] = rawApprovals.map((item) => {
+          const parsedSub = parseStructuredSubtitle(item.subtitle);
+          const existingDetails = Array.isArray(item.details) ? item.details : [];
+          if (parsedSub.length > 0) {
+            const existingLabels = new Set(existingDetails.map((d) => d.label.trim().toLowerCase()));
+            const merged = [
+              ...existingDetails,
+              ...parsedSub.filter((d) => !existingLabels.has(d.label.trim().toLowerCase())),
+            ];
+            return { ...item, details: merged };
+          }
+          return item;
+        });
         setAgents(liveAgents);
         setManagerAgents(liveAgents);
         setManagerApprovals(liveApprovals);
@@ -3167,17 +3733,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           },
           dueReminders: Array.isArray(d.dueReminders) ? d.dueReminders : [],
           recentActivity: Array.isArray(d.recentActivity) ? d.recentActivity : [],
-          interestRates:
-            Array.isArray(d.interestRates) && d.interestRates.length > 0
-              ? d.interestRates
-              : deepClone(DEMO_CUSTOMER_INTEREST_RATES),
+          interestRates: Array.isArray(d.interestRates) ? d.interestRates : [],
           profile: d.profile || {
-            ...DEMO_CUSTOMER_PROFILE,
             customerId: Number(d.summary.customerId ?? 0),
             cifNo: d.summary.cifNo || '-',
+            memberNo: d.summary.cifNo || '-',
             customerName: d.summary.customerName || 'खातेदार',
             mobileNo: d.summary.mobileNo || '-',
+            email: '',
+            address: '-',
             branchName: d.summary.branchName || 'मुख्य शाखा',
+            branchPhone: '',
+            branchAddress: '-',
+            branchTimings: '-',
+            kycVerified: false,
+            maskedAadhaar: '-',
+            maskedPan: '-',
+            nomineeName: '-',
+            nomineeRelation: '-',
+            assignedAgentName: '-',
+            assignedAgentPhone: '',
           },
           serviceRequests: liveReqs,
         };
@@ -3236,14 +3811,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       },
       dueReminders: [],
       recentActivity: [],
-      interestRates: deepClone(DEMO_CUSTOMER_INTEREST_RATES),
+      interestRates: [],
       profile: {
-        ...DEMO_CUSTOMER_PROFILE,
         customerId: Number(s.customerId ?? 0),
         cifNo: s.cifNo || currentUser.accountNumber || '-',
+        memberNo: s.cifNo || currentUser.accountNumber || '-',
         customerName: s.customerName || currentUser.name || 'खातेदार',
         mobileNo: s.mobileNo || currentUser.phone || '-',
+        email: '',
+        address: '-',
         branchName: s.branchName || 'Main Branch',
+        branchPhone: '',
+        branchAddress: '-',
+        branchTimings: '-',
+        kycVerified: false,
+        maskedAadhaar: '-',
+        maskedPan: '-',
+        nomineeName: '-',
+        nomineeRelation: '-',
+        assignedAgentName: '-',
+        assignedAgentPhone: '',
       },
       serviceRequests: deepClone(customerServiceRequests),
     };
@@ -3256,17 +3843,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     amount?: number;
     preferredSlot?: string;
     details?: { label: string; value: string }[];
+    loanApplication?: LoanApplicationData;
   }): Promise<CustomerServiceRequest> => {
+    const safeTitle = String(req.title || '').trim().slice(0, 140);
+    const safeSubtitle = String(req.subtitle || '').trim().slice(0, 460);
+
     if (!isDemoMode) {
       try {
         const res = await apiClient.post('/api/customer/service-requests', {
           type: req.type,
-          title: req.title,
-          subtitle: req.subtitle,
+          title: safeTitle,
+          subtitle: safeSubtitle,
           amount: req.amount,
           preferredSlot: req.preferredSlot,
+          details: req.details,
+          loanApplication: req.loanApplication,
         });
-        const created: CustomerServiceRequest = res.data;
+        const created: CustomerServiceRequest = {
+          ...res.data,
+          details: Array.isArray(res.data?.details) && res.data.details.length > 0
+            ? res.data.details
+            : req.details,
+          loanApplication: res.data?.loanApplication || req.loanApplication,
+        };
         setCustomerServiceRequests((prev) => [created, ...prev]);
         return created;
       } catch (err: any) {
@@ -3287,37 +3886,70 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       id: `creq_${Date.now()}`,
       referenceNo: refNo,
       type: req.type,
-      title: req.title,
-      subtitle: req.subtitle,
+      title: safeTitle,
+      subtitle: safeSubtitle,
       amount: req.amount,
       preferredSlot: req.preferredSlot,
       createdAt: `आज (${dateStr})`,
-      status: 'PENDING',
+      status: req.type === 'DOORSTEP_PICKUP' ? 'ASSIGNED' : 'PENDING',
       linkedApprovalId: approvalId,
+      details: req.details,
+      loanApplication: req.loanApplication,
+      ...(req.type === 'DOORSTEP_PICKUP'
+        ? {
+            assignedAgentId: 'agt_2',
+            assignedAgentName: DEMO_CUSTOMER_PROFILE.assignedAgentName,
+            accountNo: DEMO_CUSTOMER_PORTAL_DATA.accounts.pigmyAccounts[0]?.accountNo || '',
+          }
+        : {}),
     };
 
     setCustomerServiceRequests((prev) => [newItem, ...prev]);
 
+    // Cross-Portal Demo Sync: Doorstep Pickup appears directly on the Assigned Pigmy Agent's Home screen!
+    if (isDemoMode && req.type === 'DOORSTEP_PICKUP') {
+      const pickupEntry: AgentPickupRequest = {
+        id: `pck_${newItem.id}`,
+        referenceNo: refNo,
+        customerId: DEMO_CUSTOMER_PROFILE.customerId,
+        customerName: currentUser.name || DEMO_CUSTOMER_PROFILE.customerName,
+        customerPhone: currentUser.phone || DEMO_CUSTOMER_PROFILE.mobileNo,
+        customerAddress: DEMO_CUSTOMER_PROFILE.address,
+        accountNo: DEMO_CUSTOMER_PORTAL_DATA.accounts.pigmyAccounts[0]?.accountNo || '',
+        title: safeTitle,
+        subtitle: safeSubtitle,
+        amount: req.amount,
+        preferredSlot: req.preferredSlot,
+        createdAt: `आज (${dateStr})`,
+        status: 'ASSIGNED',
+        assignedAgentId: 'agt_2',
+        assignedAgentName: DEMO_CUSTOMER_PROFILE.assignedAgentName,
+        linkedCustomerRequestId: newItem.id,
+      };
+      setAgentPickupRequests((prev) => [pickupEntry, ...prev]);
+    }
+
     // Cross-Portal Demo Sync: Loan & Deposit requests appear directly in Manager's Approvals tab!
     if (isDemoMode && approvalId) {
+      const mergedDetails: { label: string; value: string }[] = [
+        { label: 'अर्ज संदर्भ क्र.', value: refNo },
+        { label: 'CIF क्रमांक', value: req.loanApplication?.cifNo || currentUser.accountNumber || DEMO_CUSTOMER_PROFILE.cifNo },
+        { label: 'मोबाईल क्र.', value: req.loanApplication?.mobileNo || currentUser.phone || DEMO_CUSTOMER_PROFILE.mobileNo },
+        ...(req.details || []),
+      ];
       setManagerApprovals((prev) => [
         {
           id: approvalId,
           category: req.type === 'LOAN_APPLY' ? 'LOAN_APP' : 'CUSTOMER_KYC',
-          title: `${currentUser.name || DEMO_CUSTOMER_PROFILE.customerName} — ${req.title}`,
-          subtitle: `${req.subtitle} (खातेदार अ‍ॅपवरून अर्ज)`,
+          title: `${currentUser.name || DEMO_CUSTOMER_PROFILE.customerName} — ${safeTitle}`,
+          subtitle: safeSubtitle,
           amount: Number(req.amount || 0),
           requestedBy: `${currentUser.name || DEMO_CUSTOMER_PROFILE.customerName} (खातेदार)`,
           requestedAt: 'आत्ताच',
           branchId: 1,
-          branchName: DEMO_CUSTOMER_PROFILE.branchName,
+          branchName: req.loanApplication?.branchName || DEMO_CUSTOMER_PROFILE.branchName,
           status: 'PENDING',
-          details: req.details || [
-            { label: 'संदर्भ क्र.', value: refNo },
-            { label: 'CIF क्रमांक', value: currentUser.accountNumber || DEMO_CUSTOMER_PROFILE.cifNo },
-            { label: 'मोबाईल क्र.', value: currentUser.phone || DEMO_CUSTOMER_PROFILE.mobileNo },
-            { label: 'रक्कम', value: req.amount ? `₹${req.amount.toLocaleString('en-IN')}` : '-' },
-          ],
+          details: mergedDetails,
         },
         ...prev,
       ]);
@@ -3387,19 +4019,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [collections, isAuthenticated, isDemoMode]);
 
+  // Keep ref to latest bulkSyncCollections to avoid stale closures in NetInfo / AppState listeners
+  const bulkSyncRef = useRef(bulkSyncCollections);
+  bulkSyncRef.current = bulkSyncCollections;
+
   // Automatic Background Sync Listener (Agent only)
   useEffect(() => {
     if (!isAuthenticated || currentRole !== 'AGENT' || isDemoMode) return;
 
     const handleNetworkChange = (state: any) => {
       if (state.isConnected) {
-        bulkSyncCollections().catch(err => console.log('Auto-sync failed on network change'));
+        bulkSyncRef.current().catch(() => console.log('Auto-sync failed on network change'));
       }
     };
 
     const handleAppStateChange = (nextAppState: AppStateStatus) => {
       if (nextAppState === 'active') {
-        bulkSyncCollections().catch(err => console.log('Auto-sync failed on app foreground'));
+        bulkSyncRef.current().catch(() => console.log('Auto-sync failed on app foreground'));
       }
     };
 
@@ -3410,13 +4046,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       unsubscribeNetInfo();
       appStateSubscription.remove();
     };
-  }, [isAuthenticated, agentId, isDemoMode]);
+  }, [isAuthenticated, currentRole, agentId, isDemoMode]);
 
   return (
     <AuthContext.Provider
       value={{
         isAuthenticated,
         isDemoMode,
+        sansthaName,
+        selectedSanstha,
+        selectSanstha,
+        setDemoSansthaName,
+        resetDemoData,
         currentRole,
         currentUser,
         login,
@@ -3430,6 +4071,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         managerApprovals,
         managerAgents,
         customerServiceRequests,
+        agentPickupRequests,
+        fetchAgentPickupRequests,
+        updatePickupRequestStatus,
         fetchManagerCommandData,
         updateManagerApproval,
         toggleManagerAgentLock,
@@ -3451,6 +4095,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         fetchPigmySchemes,
         fetchDropdowns,
         bulkSyncCollections,
+        retryFailedCollection,
+        discardFailedCollection,
         getPassbookStatement,
         fetchPassbookStatement,
         getCollectionReport,

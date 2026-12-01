@@ -9,6 +9,8 @@ export interface User {
   avatarUrl?: string;
   accountNumber?: string;
   agentId?: string;
+  branchId?: number;
+  branchName?: string;
   limit?: number;
   username?: string;
 }
@@ -47,6 +49,8 @@ export interface PigmiAccount {
 
 export type ProductType = 'PIGMY' | 'LOAN' | 'SAVING' | 'RD';
 
+export type LoanCalculationMethod = 'REDUCING_EMI' | 'FLAT_EMI' | 'DAILY_REDUCING' | 'BULLET';
+
 export interface DoorstepPigmyAccount {
   accountId: number | string;
   accountNo: string;
@@ -71,6 +75,11 @@ export interface DoorstepLoanAccount {
   currentBalance: number; // Principal Outstanding
   targetAmount: number; // Installment EMI
   interestRate?: number;
+  penaltyInterestRate?: number;
+  calculationMethod?: LoanCalculationMethod;
+  repaymentFrequency?: string;
+  accruedInterest?: number;
+  penalInterest?: number;
   lastPaidDate?: string;
   isAgentAllowed?: boolean;
   status?: string;
@@ -128,6 +137,7 @@ export interface CollectionRecord {
   accountNumber: string;
   oldAccountNo?: string;
   customerName: string;
+  customerPhone?: string;
   agentId: string;
   agentName: string;
   amount: number;
@@ -137,7 +147,8 @@ export interface CollectionRecord {
   timestamp: string;
   collectionTimestamp?: string; // Exact ISO timestamp captured at collection time for offline sync
   status: 'COLLECTED' | 'VERIFIED' | 'REJECTED';
-  syncStatus: 'SYNC_PENDING' | 'SYNCED'; // For offline-first architecture
+  syncStatus: 'SYNC_PENDING' | 'SYNCED' | 'SYNC_FAILED'; // For offline-first architecture
+  syncError?: string;
   notes?: string;
   remarks?: string;
   // Loan-specific fields
@@ -461,6 +472,12 @@ export interface CustomerPortalAccountItem {
   sanctionedAmount?: number;
   nextEmiDate?: string;
   agentName?: string;
+  calculationMethod?: LoanCalculationMethod;
+  repaymentFrequency?: string;
+  penaltyInterestRate?: number;
+  accruedInterest?: number;
+  penalInterest?: number;
+  totalPayableToday?: number;
 }
 
 export interface CustomerDueReminder {
@@ -472,6 +489,12 @@ export interface CustomerDueReminder {
   amount: number;
   daysLeft: number;
   status: 'DUE_SOON' | 'OVERDUE';
+  calculationMethod?: LoanCalculationMethod;
+  interestRate?: number;
+  penaltyInterestRate?: number;
+  principalDue?: number;
+  regularInterestDue?: number;
+  penalInterestDue?: number;
 }
 
 export interface CustomerShareAccount {
@@ -493,7 +516,7 @@ export interface CustomerLoanEmiItem {
   principalPart: number;
   interestPart: number;
   remainingBalance: number;
-  status: 'PAID' | 'UPCOMING' | 'DUE';
+  status: 'PAID' | 'UPCOMING' | 'DUE' | 'OVERDUE';
 }
 
 export interface CustomerRecentActivityItem {
@@ -516,7 +539,31 @@ export type CustomerServiceRequestType =
   | 'CERTIFICATE'
   | 'SUPPORT_TICKET';
 
-export type CustomerServiceRequestStatus = 'PENDING' | 'APPROVED' | 'COMPLETED' | 'REJECTED';
+export type CustomerServiceRequestStatus = 'PENDING' | 'ASSIGNED' | 'APPROVED' | 'COMPLETED' | 'REJECTED';
+
+export interface LoanApplicationData {
+  schemeName: string;
+  interestRate?: number;
+  calculationMethod?: LoanCalculationMethod;
+  requestedAmount: number;
+  tenureMonths: number;
+  estimatedInstallment?: number;
+  estimatedTotalPayable?: number;
+  repaymentFrequency?: string;
+  purpose: string;
+  occupation: string;
+  monthlyIncome?: number;
+  securityType: string;
+  collateralDetail?: string;
+  guarantorName?: string;
+  guarantorMobile?: string;
+  remarks?: string;
+  customerName?: string;
+  cifNo?: string;
+  memberNo?: string;
+  mobileNo?: string;
+  branchName?: string;
+}
 
 export interface CustomerServiceRequest {
   id: string;
@@ -529,6 +576,30 @@ export interface CustomerServiceRequest {
   createdAt: string;
   status: CustomerServiceRequestStatus;
   linkedApprovalId?: string;
+  assignedAgentId?: string | number;
+  assignedAgentName?: string;
+  accountNo?: string;
+  details?: { label: string; value: string }[];
+  loanApplication?: LoanApplicationData;
+}
+
+export interface AgentPickupRequest {
+  id: string;
+  referenceNo: string;
+  customerId?: number | string;
+  customerName: string;
+  customerPhone?: string;
+  customerAddress?: string;
+  accountNo?: string;
+  title: string;
+  subtitle: string;
+  amount?: number;
+  preferredSlot?: string;
+  createdAt: string;
+  status: CustomerServiceRequestStatus;
+  assignedAgentId?: string | number;
+  assignedAgentName?: string;
+  linkedCustomerRequestId?: string;
 }
 
 export interface CustomerInterestRateItem {
@@ -538,6 +609,9 @@ export interface CustomerInterestRateItem {
   generalRate: string;
   seniorRate?: string;
   minAmount: string;
+  calculationMethod?: LoanCalculationMethod;
+  repaymentFrequency?: string;
+  penaltyRate?: string;
 }
 
 export interface CustomerProfileInfo {

@@ -1,9 +1,9 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useCallback } from 'react';
 import {
   View,
   Text,
   StyleSheet,
-  ScrollView,
+  FlatList,
   TouchableOpacity,
   TextInput,
   RefreshControl,
@@ -14,6 +14,7 @@ import { useThemeColors } from '../../../context/ThemeContext';
 import { useAgentDashboard } from '../AgentDashboardContext';
 import { SkeletonCard } from '../../../components/ui/SkeletonCard';
 import { StatusPill } from '../../../components/ui/StatusPill';
+import { PigmiAccount } from '../../../types';
 import { RADIUS } from '../../../theme/tokens';
 import { triggerLightHaptic } from '../../../utils/haptics';
 
@@ -24,6 +25,17 @@ export const AgentCollectTab: React.FC = () => {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [collectFilter, setCollectFilter] = useState<'ALL' | 'PENDING' | 'DONE'>('ALL');
+
+  const { pendingCount, doneCount } = useMemo(() => {
+    let done = 0;
+    for (const acc of myAssignedAccounts) {
+      if (isAccCollectedToday(acc)) done += 1;
+    }
+    return {
+      doneCount: done,
+      pendingCount: Math.max(0, myAssignedAccounts.length - done),
+    };
+  }, [myAssignedAccounts, isAccCollectedToday]);
 
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -52,6 +64,55 @@ export const AgentCollectTab: React.FC = () => {
     });
   }, [myAssignedAccounts, searchQuery, collectFilter, isAccCollectedToday]);
 
+  const renderItem = useCallback(
+    ({ item: acc }: { item: PigmiAccount }) => {
+      const done = isAccCollectedToday(acc);
+      const initials = (acc.customerName || 'C')
+        .split(' ')
+        .slice(0, 2)
+        .map((p) => p[0]?.toUpperCase() || '')
+        .join('');
+
+      return (
+        <TouchableOpacity
+          style={[styles.custCard, { backgroundColor: colors.card, borderColor: colors.border }]}
+          onPress={() => handleSelectCustomer(acc)}
+          activeOpacity={0.8}
+        >
+          <View style={[styles.custAvatar, { backgroundColor: done ? colors.successBg : colors.infoBg }]}>
+            <Text style={{ fontSize: 13, fontWeight: '800', color: done ? colors.successText : colors.primary }}>
+              {initials}
+            </Text>
+          </View>
+          <View style={{ flex: 1 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <Text style={[styles.custName, { color: colors.text }]} numberOfLines={1}>
+                {acc.customerName}
+              </Text>
+              {acc.oldAccountNo ? <StatusPill label={`जुना #${acc.oldAccountNo}`} tone="success" /> : null}
+            </View>
+            <Text style={{ fontSize: 11.5, color: colors.textMuted, marginTop: 2 }}>
+              A/c: {acc.accountNumber} • Bal: ₹{Number(acc.currentBalance || 0).toLocaleString('en-IN')}
+            </Text>
+            <Text style={{ fontSize: 11, color: colors.primary, fontWeight: '700', marginTop: 2 }}>
+              हप्ता: ₹{acc.dailyTargetAmount}/day
+            </Text>
+          </View>
+
+          {done ? (
+            <StatusPill label="जमा ✓" tone="success" />
+          ) : (
+            <View style={[styles.collectMiniBtn, { backgroundColor: colors.primaryDark }]}>
+              <Text style={{ color: '#FFFFFF', fontSize: 11.5, fontWeight: '800' }}>वसुली</Text>
+              <ChevronRight size={14} color="#FFFFFF" />
+            </View>
+          )}
+        </TouchableOpacity>
+      );
+    },
+    [colors, handleSelectCustomer, isAccCollectedToday]
+  );
+
   return (
     <View style={[styles.screenBg, { backgroundColor: colors.background }]}>
       <View style={[styles.searchHeader, { backgroundColor: colors.card, borderBottomColor: colors.border }]}>
@@ -78,14 +139,8 @@ export const AgentCollectTab: React.FC = () => {
           {(
             [
               { key: 'ALL', label: `${t.all} (${myAssignedAccounts.length})` },
-              {
-                key: 'PENDING',
-                label: `${t.pending} (${myAssignedAccounts.filter((a) => !isAccCollectedToday(a)).length})`,
-              },
-              {
-                key: 'DONE',
-                label: `${t.done} (${myAssignedAccounts.filter((a) => isAccCollectedToday(a)).length})`,
-              },
+              { key: 'PENDING', label: `${t.pending} (${pendingCount})` },
+              { key: 'DONE', label: `${t.done} (${doneCount})` },
             ] as const
           ).map((chip) => {
             const active = collectFilter === chip.key;
@@ -113,75 +168,36 @@ export const AgentCollectTab: React.FC = () => {
         </View>
       </View>
 
-      <ScrollView
-        contentContainerStyle={styles.scrollPad}
-        showsVerticalScrollIndicator={false}
-        keyboardShouldPersistTaps="handled"
-        keyboardDismissMode="on-drag"
-        refreshControl={<RefreshControl refreshing={isLoadingAccounts} onRefresh={refreshAgentData} />}
-      >
-        {isLoadingAccounts && myAssignedAccounts.length === 0 ? (
+      {isLoadingAccounts && myAssignedAccounts.length === 0 ? (
+        <View style={styles.scrollPad}>
           <SkeletonCard count={5} />
-        ) : filtered.length === 0 ? (
-          <View style={[styles.emptyCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
-            <Text style={{ fontSize: 14, fontWeight: '700', color: colors.text }}>
-              कोणतेही खाते सापडले नाही
-            </Text>
-            <Text style={{ fontSize: 12, color: colors.textMuted, marginTop: 4, textAlign: 'center' }}>
-              शोध किंवा फिल्टर बदलून पुन्हा पहा, किंवा खाली ओढून रिफ्रेश करा.
-            </Text>
-          </View>
-        ) : (
-          filtered.map((acc) => {
-            const done = isAccCollectedToday(acc);
-            const initials = (acc.customerName || 'C')
-              .split(' ')
-              .slice(0, 2)
-              .map((p) => p[0]?.toUpperCase() || '')
-              .join('');
-
-            return (
-              <TouchableOpacity
-                key={acc.id}
-                style={[styles.custCard, { backgroundColor: colors.card, borderColor: colors.border }]}
-                onPress={() => handleSelectCustomer(acc)}
-                activeOpacity={0.8}
-              >
-                <View style={[styles.custAvatar, { backgroundColor: done ? colors.successBg : colors.infoBg }]}>
-                  <Text style={{ fontSize: 13, fontWeight: '800', color: done ? colors.successText : colors.primary }}>
-                    {initials}
-                  </Text>
-                </View>
-                <View style={{ flex: 1 }}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <Text style={[styles.custName, { color: colors.text }]} numberOfLines={1}>
-                      {acc.customerName}
-                    </Text>
-                    {acc.oldAccountNo ? (
-                      <StatusPill label={`जुना #${acc.oldAccountNo}`} tone="success" />
-                    ) : null}
-                  </View>
-                  <Text style={{ fontSize: 11.5, color: colors.textMuted, marginTop: 2 }}>
-                    A/c: {acc.accountNumber} • Bal: ₹{Number(acc.currentBalance || 0).toLocaleString('en-IN')}
-                  </Text>
-                  <Text style={{ fontSize: 11, color: colors.primary, fontWeight: '700', marginTop: 2 }}>
-                    हप्ता: ₹{acc.dailyTargetAmount}/day
-                  </Text>
-                </View>
-
-                {done ? (
-                  <StatusPill label="जमा ✓" tone="success" />
-                ) : (
-                  <View style={[styles.collectMiniBtn, { backgroundColor: colors.primaryDark }]}>
-                    <Text style={{ color: '#FFFFFF', fontSize: 11.5, fontWeight: '800' }}>वसुली</Text>
-                    <ChevronRight size={14} color="#FFFFFF" />
-                  </View>
-                )}
-              </TouchableOpacity>
-            );
-          })
-        )}
-      </ScrollView>
+        </View>
+      ) : (
+        <FlatList
+          data={filtered}
+          keyExtractor={(item) => item.id}
+          renderItem={renderItem}
+          contentContainerStyle={styles.scrollPad}
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          initialNumToRender={15}
+          maxToRenderPerBatch={15}
+          windowSize={7}
+          removeClippedSubviews
+          refreshControl={<RefreshControl refreshing={isLoadingAccounts} onRefresh={refreshAgentData} />}
+          ListEmptyComponent={
+            <View style={[styles.emptyCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
+              <Text style={{ fontSize: 14, fontWeight: '700', color: colors.text }}>
+                कोणतेही खाते सापडले नाही
+              </Text>
+              <Text style={{ fontSize: 12, color: colors.textMuted, marginTop: 4, textAlign: 'center' }}>
+                शोध किंवा फिल्टर बदलून पुन्हा पहा, किंवा खाली ओढून रिफ्रेश करा.
+              </Text>
+            </View>
+          }
+        />
+      )}
     </View>
   );
 };

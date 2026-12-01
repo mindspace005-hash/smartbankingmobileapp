@@ -9,6 +9,7 @@ import {
   ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
+  Modal,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import {
@@ -29,11 +30,18 @@ import {
   Briefcase,
   UserCheck,
   Users,
+  Pencil,
+  X,
+  RotateCcw,
+  Building2,
+  CheckCircle2,
+  Search,
 } from 'lucide-react-native';
 import { UserRole } from '../types';
 import { useThemeColors } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
-import { CONFIG } from '../config';
+import { IS_SALES_DEMO_BUILD, IS_LIVE_ONLY_BUILD, SANSTHA_OPTIONS, SansthaKey } from '../config';
+import { useToast } from '../components/ui/ToastProvider';
 import { NetworkIndicator } from '../components/NetworkIndicator';
 import { RADIUS } from '../theme/tokens';
 import { triggerErrorHaptic, triggerLightHaptic, triggerSuccessHaptic } from '../utils/haptics';
@@ -43,10 +51,24 @@ interface LoginScreenProps {
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
-  const { activateCustomerTempPin, loginDemo } = useAuth();
-  const [connectionMode, setConnectionMode] = useState<'DEMO' | 'LIVE'>('DEMO');
+  const {
+    activateCustomerTempPin,
+    loginDemo,
+    sansthaName,
+    selectedSanstha,
+    selectSanstha,
+    setDemoSansthaName,
+  } = useAuth();
+  const { showToast } = useToast();
+  const [connectionMode, setConnectionMode] = useState<'DEMO' | 'LIVE'>(
+    IS_LIVE_ONLY_BUILD ? 'LIVE' : 'DEMO'
+  );
   const [selectedPortal, setSelectedPortal] = useState<UserRole>('AGENT');
   const [customerSetupMode, setCustomerSetupMode] = useState(false);
+  const [showNameModal, setShowNameModal] = useState(false);
+  const [customNameInput, setCustomNameInput] = useState('');
+  const [showSansthaModal, setShowSansthaModal] = useState(false);
+  const [sansthaSearch, setSansthaSearch] = useState('');
 
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -59,7 +81,42 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
 
   const { colors, language, t, toggleTheme, toggleLanguage } = useThemeColors();
 
-  const isDemo = connectionMode === 'DEMO';
+  const isDemo = IS_SALES_DEMO_BUILD ? true : IS_LIVE_ONLY_BUILD ? false : connectionMode === 'DEMO';
+
+  const filteredSansthas = SANSTHA_OPTIONS.filter((opt) => {
+    const q = sansthaSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      opt.name.toLowerCase().includes(q) ||
+      opt.code.toLowerCase().includes(q) ||
+      opt.city.toLowerCase().includes(q)
+    );
+  });
+
+  const handlePickSanstha = async (key: SansthaKey) => {
+    await selectSanstha(key);
+    triggerSuccessHaptic();
+    const chosen = SANSTHA_OPTIONS.find((s) => s.key === key);
+    showToast(`${chosen?.name || key} निवडली!`, 'success', 'पतसंस्था सेट');
+    setShowSansthaModal(false);
+    setSansthaSearch('');
+    setError('');
+  };
+
+  const handleSaveCustomSanstha = async () => {
+    await setDemoSansthaName(customNameInput);
+    triggerSuccessHaptic();
+    showToast('क्लायंट पतसंस्थेचे नाव अपडेट केले!', 'success', 'Demo Branding');
+    setShowNameModal(false);
+  };
+
+  const handleResetSansthaName = async () => {
+    await setDemoSansthaName('');
+    setCustomNameInput('');
+    triggerLightHaptic();
+    showToast('डिफॉल्ट नाव पुनर्स्थापित केले.', 'info', 'Demo Branding');
+    setShowNameModal(false);
+  };
 
   const portalLabel =
     selectedPortal === 'AGENT'
@@ -192,24 +249,46 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
           <View style={styles.topUtilityRow}>
             <NetworkIndicator />
             <View style={styles.utilityBtns}>
-              <TouchableOpacity
-                style={[
-                  styles.utilityBtn,
-                  isDemo && { backgroundColor: 'rgba(251, 191, 36, 0.28)', borderColor: '#FDE68A' },
-                ]}
-                onPress={() => {
-                  triggerLightHaptic();
-                  setConnectionMode((prev) => (prev === 'DEMO' ? 'LIVE' : 'DEMO'));
-                  setCustomerSetupMode(false);
-                  setError('');
-                }}
-                activeOpacity={0.75}
-              >
-                {isDemo ? <Sparkles size={13} color="#FDE68A" /> : <Server size={13} color="#FFFFFF" />}
-                <Text style={[styles.utilityBtnText, isDemo && { color: '#FEF3C7' }]}>
-                  {isDemo ? 'DEMO' : 'LIVE'}
-                </Text>
-              </TouchableOpacity>
+              {IS_SALES_DEMO_BUILD ? (
+                <View
+                  style={[
+                    styles.utilityBtn,
+                    { backgroundColor: 'rgba(251, 191, 36, 0.28)', borderColor: '#FDE68A' },
+                  ]}
+                >
+                  <Sparkles size={13} color="#FDE68A" />
+                  <Text style={[styles.utilityBtnText, { color: '#FEF3C7' }]}>SALES DEMO</Text>
+                </View>
+              ) : IS_LIVE_ONLY_BUILD ? (
+                <View
+                  style={[
+                    styles.utilityBtn,
+                    { backgroundColor: 'rgba(16, 185, 129, 0.26)', borderColor: '#A7F3D0' },
+                  ]}
+                >
+                  <Server size={12} color="#A7F3D0" />
+                  <Text style={[styles.utilityBtnText, { color: '#ECFDF5' }]}>LIVE CBS</Text>
+                </View>
+              ) : (
+                <TouchableOpacity
+                  style={[
+                    styles.utilityBtn,
+                    isDemo && { backgroundColor: 'rgba(251, 191, 36, 0.28)', borderColor: '#FDE68A' },
+                  ]}
+                  onPress={() => {
+                    triggerLightHaptic();
+                    setConnectionMode((prev) => (prev === 'DEMO' ? 'LIVE' : 'DEMO'));
+                    setCustomerSetupMode(false);
+                    setError('');
+                  }}
+                  activeOpacity={0.75}
+                >
+                  {isDemo ? <Sparkles size={13} color="#FDE68A" /> : <Server size={13} color="#FFFFFF" />}
+                  <Text style={[styles.utilityBtnText, isDemo && { color: '#FEF3C7' }]}>
+                    {isDemo ? 'DEMO' : 'LIVE'}
+                  </Text>
+                </TouchableOpacity>
+              )}
 
               <TouchableOpacity
                 style={styles.utilityBtn}
@@ -240,8 +319,34 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
             <View style={styles.emblemOuter}>
               <Landmark size={34} color="#FFFFFF" strokeWidth={2} />
             </View>
-            <Text style={styles.bankTitle}>{CONFIG.SANSTHA_NAME}</Text>
+            <Text style={styles.bankTitle}>{sansthaName}</Text>
             <Text style={[styles.bankSub, { color: colors.headerSubtext }]}>{t.appTagline}</Text>
+            {isDemo ? (
+              <TouchableOpacity
+                style={styles.customNamePill}
+                onPress={() => {
+                  triggerLightHaptic();
+                  setCustomNameInput(sansthaName);
+                  setShowNameModal(true);
+                }}
+                activeOpacity={0.8}
+              >
+                <Pencil size={11} color="#FEF3C7" />
+                <Text style={styles.customNamePillText}>क्लायंट पतसंस्थेचे नाव बदला</Text>
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity
+                style={styles.customNamePill}
+                onPress={() => {
+                  triggerLightHaptic();
+                  setShowSansthaModal(true);
+                }}
+                activeOpacity={0.8}
+              >
+                <Building2 size={12} color="#FEF3C7" />
+                <Text style={styles.customNamePillText}>पतसंस्था बदला (Select Society)</Text>
+              </TouchableOpacity>
+            )}
           </View>
         </LinearGradient>
 
@@ -493,7 +598,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
             <View style={styles.securityNoteRow}>
               <ShieldCheck size={14} color={colors.success} />
               <Text style={[styles.securityNoteText, { color: colors.textMuted }]}>
-                {isDemo
+                {IS_SALES_DEMO_BUILD
+                  ? 'Offline-Ready Sales Demo • सर्व पोर्टल्स १-टॅपमध्ये उपलब्ध'
+                  : isDemo
                   ? 'Demo Mode Active • Live Server साठी वर DEMO वर टॅप करा'
                   : '256-bit Encrypted CBS Session • Device Protected'}
               </Text>
@@ -501,10 +608,157 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
           </View>
 
           <Text style={[styles.footerText, { color: colors.textMuted }]}>
-            PAT Financial Core Banking System • v1.0
+            MindSpace SmartBanking Suite • v1.0.1
           </Text>
         </View>
       </ScrollView>
+
+      {/* Custom Client Sanstha Name Modal (Sales Demo Personalization) */}
+      <Modal
+        visible={showNameModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowNameModal(false)}
+      >
+        <KeyboardAvoidingView
+          style={styles.modalOverlay}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        >
+          <View style={[styles.modalCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.modalTitle, { color: colors.text }]}>क्लायंट पतसंस्थेचे नाव</Text>
+                <Text style={{ fontSize: 11.5, color: colors.textMuted, marginTop: 2 }}>
+                  हे नाव अ‍ॅप हेडर, डिजिटल पावती आणि WhatsApp मेसेजवर दिसेल
+                </Text>
+              </View>
+              <TouchableOpacity
+                style={[styles.modalCloseBtn, { backgroundColor: colors.surfaceMuted }]}
+                onPress={() => setShowNameModal(false)}
+              >
+                <X size={17} color={colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+
+            <TextInput
+              style={[
+                styles.modalInput,
+                { backgroundColor: colors.surfaceMuted, borderColor: colors.primary, color: colors.text },
+              ]}
+              value={customNameInput}
+              onChangeText={setCustomNameInput}
+              placeholder="उदा. श्री छत्रपती नागरी सहकारी पतसंस्था"
+              placeholderTextColor={colors.textMuted}
+              autoFocus
+            />
+
+            <View style={styles.modalBtnRow}>
+              <TouchableOpacity
+                style={[styles.modalResetBtn, { backgroundColor: colors.surfaceMuted, borderColor: colors.border }]}
+                onPress={handleResetSansthaName}
+              >
+                <RotateCcw size={14} color={colors.textSecondary} />
+                <Text style={{ fontSize: 12.5, fontWeight: '700', color: colors.textSecondary }}>डिफॉल्ट</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.modalSaveBtn, { backgroundColor: colors.primaryDark }]}
+                onPress={handleSaveCustomSanstha}
+              >
+                <Text style={{ fontSize: 13.5, fontWeight: '800', color: '#FFFFFF' }}>नाव सेव्ह करा</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Multi-Sanstha Society Selector Modal (Live CBS Mode) */}
+      <Modal
+        visible={showSansthaModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowSansthaModal(false)}
+      >
+        <KeyboardAvoidingView
+          style={styles.modalOverlay}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        >
+          <View style={[styles.modalCard, { backgroundColor: colors.card, borderColor: colors.border, maxHeight: '80%' }]}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.modalTitle, { color: colors.text }]}>तुमची पतसंस्था निवडा</Text>
+                <Text style={{ fontSize: 11.5, color: colors.textMuted, marginTop: 2 }}>
+                  संस्था कोड किंवा नावाने शोधा — निवडलेली संस्था सेव्ह राहील
+                </Text>
+              </View>
+              <TouchableOpacity
+                style={[styles.modalCloseBtn, { backgroundColor: colors.surfaceMuted }]}
+                onPress={() => setShowSansthaModal(false)}
+              >
+                <X size={17} color={colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+
+            <View
+              style={[
+                styles.sansthaSearchBox,
+                { backgroundColor: colors.surfaceMuted, borderColor: colors.border },
+              ]}
+            >
+              <Search size={15} color={colors.textMuted} />
+              <TextInput
+                style={{ flex: 1, fontSize: 13.5, fontWeight: '600', color: colors.text }}
+                value={sansthaSearch}
+                onChangeText={setSansthaSearch}
+                placeholder="संस्था नाव किंवा कोड (उदा. BAMB01)"
+                placeholderTextColor={colors.textMuted}
+                autoCorrect={false}
+              />
+              {sansthaSearch.length > 0 && (
+                <TouchableOpacity onPress={() => setSansthaSearch('')}>
+                  <X size={15} color={colors.textMuted} />
+                </TouchableOpacity>
+              )}
+            </View>
+
+            <ScrollView style={{ maxHeight: 280 }} showsVerticalScrollIndicator={false}>
+              {filteredSansthas.map((item) => {
+                const isSelected = selectedSanstha === item.key;
+                return (
+                  <TouchableOpacity
+                    key={item.key}
+                    style={[
+                      styles.sansthaOptionRow,
+                      {
+                        backgroundColor: isSelected ? colors.infoBg : colors.surfaceMuted,
+                        borderColor: isSelected ? colors.primary : colors.border,
+                      },
+                    ]}
+                    onPress={() => handlePickSanstha(item.key)}
+                    activeOpacity={0.8}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Text style={{ fontSize: 13.5, fontWeight: '800', color: colors.text }}>
+                          {item.name}
+                        </Text>
+                      </View>
+                      <Text style={{ fontSize: 11, color: colors.textMuted, marginTop: 2 }}>
+                        कोड: {item.code} • {item.city}
+                      </Text>
+                    </View>
+                    {isSelected && <CheckCircle2 size={18} color={colors.primaryDark} />}
+                  </TouchableOpacity>
+                );
+              })}
+              {filteredSansthas.length === 0 && (
+                <Text style={{ textAlign: 'center', color: colors.textMuted, paddingVertical: 20, fontSize: 13 }}>
+                  संस्था आढळली नाही.
+                </Text>
+              )}
+            </ScrollView>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </KeyboardAvoidingView>
   );
 };
@@ -747,5 +1001,99 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: '600',
     marginTop: 20,
+  },
+  customNamePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    marginTop: 10,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    backgroundColor: 'rgba(255,255,255,0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(253, 230, 138, 0.45)',
+  },
+  customNamePillText: {
+    color: '#FEF3C7',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.62)',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  modalCard: {
+    borderRadius: 20,
+    borderWidth: 1,
+    padding: 18,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+    marginBottom: 14,
+  },
+  modalTitle: {
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  modalCloseBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  modalInput: {
+    borderWidth: 1.5,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 13,
+    height: 48,
+    fontSize: 14.5,
+    fontWeight: '700',
+    marginBottom: 14,
+  },
+  modalBtnRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  modalResetBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingHorizontal: 14,
+    height: 44,
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
+  },
+  modalSaveBtn: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    height: 44,
+    borderRadius: RADIUS.md,
+  },
+  sansthaSearchBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 11,
+    height: 42,
+    marginBottom: 10,
+  },
+  sansthaOptionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    borderWidth: 1.2,
+    borderRadius: RADIUS.md,
+    padding: 12,
+    marginBottom: 8,
   },
 });

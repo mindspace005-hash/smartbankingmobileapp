@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -6,26 +6,64 @@ import {
   ScrollView,
   TouchableOpacity,
   TextInput,
+  RefreshControl,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Calculator, Percent, ArrowRight, Sparkles } from 'lucide-react-native';
 import { useThemeColors } from '../../../context/ThemeContext';
 import { SectionHeader } from '../../../components/ui/AppCard';
+import { StatusPill } from '../../../components/ui/StatusPill';
+import { CustomerInterestRateItem, LoanCalculationMethod } from '../../../types';
 import { RADIUS, TABULAR_NUMS } from '../../../theme/tokens';
 import { triggerLightHaptic } from '../../../utils/haptics';
+import {
+  calculateLoanByScheme,
+  inferLoanCalculationMethod,
+} from '../../../utils/loanCalculator';
 import { useCustomerDashboard } from '../CustomerDashboardContext';
 
 type CalcMode = 'FD' | 'RD' | 'EMI';
 
+const parseRateNumber = (rateText?: string): string | null => {
+  if (!rateText) return null;
+  const match = String(rateText).match(/\d+(\.\d+)?/);
+  return match ? match[0] : null;
+};
+
 export const CustomerCalculatorsTab: React.FC<any> = ({ navigation }) => {
   const { colors } = useThemeColors();
-  const { data, triggerServiceModal } = useCustomerDashboard();
+  const { data, refreshing, reloadData, triggerServiceModal } = useCustomerDashboard();
 
   const [mode, setMode] = useState<CalcMode>('FD');
+  const [loanMethod, setLoanMethod] = useState<LoanCalculationMethod>('REDUCING_EMI');
+  const [selectedLoanSchemeName, setSelectedLoanSchemeName] = useState<string>('');
   const [amountStr, setAmountStr] = useState('100000');
   const [monthsStr, setMonthsStr] = useState('24');
   const [rateStr, setRateStr] = useState('9.25');
   const [seniorCitizen, setSeniorCitizen] = useState(false);
+
+  const rates = data?.interestRates || [];
+  const loanSchemes = useMemo(
+    () => rates.filter((r) => r.category === 'LOAN'),
+    [rates]
+  );
+
+  const getDefaultRateForMode = useCallback(
+    (targetMode: CalcMode): string => {
+      const targetCat = targetMode === 'EMI' ? 'LOAN' : targetMode;
+      const matched = rates.find((item) => item.category === targetCat);
+      const parsed = parseRateNumber(matched?.generalRate);
+      if (parsed) return parsed;
+      return targetMode === 'FD' ? '9.25' : targetMode === 'RD' ? '8.50' : '12.50';
+    },
+    [rates]
+  );
+
+  useEffect(() => {
+    if (rates.length > 0) {
+      setRateStr(getDefaultRateForMode(mode));
+    }
+  }, [rates.length, mode, getDefaultRateForMode]);
 
   const switchMode = (next: CalcMode) => {
     triggerLightHaptic();
@@ -33,17 +71,31 @@ export const CustomerCalculatorsTab: React.FC<any> = ({ navigation }) => {
     if (next === 'FD') {
       setAmountStr('100000');
       setMonthsStr('24');
-      setRateStr('9.25');
+      setRateStr(getDefaultRateForMode('FD'));
     } else if (next === 'RD') {
       setAmountStr('2000');
       setMonthsStr('36');
-      setRateStr('8.50');
+      setRateStr(getDefaultRateForMode('RD'));
     } else {
       setAmountStr('200000');
       setMonthsStr('36');
-      setRateStr('12.50');
+      setRateStr(getDefaultRateForMode('EMI'));
       setSeniorCitizen(false);
     }
+  };
+
+  const applySansthaRate = (item: CustomerInterestRateItem) => {
+    triggerLightHaptic();
+    const targetMode: CalcMode =
+      item.category === 'LOAN' ? 'EMI' : item.category === 'RD' ? 'RD' : 'FD';
+    setMode(targetMode);
+    if (targetMode === 'EMI') {
+      setSeniorCitizen(false);
+      setSelectedLoanSchemeName(item.tenureOrScheme);
+      setLoanMethod(inferLoanCalculationMethod(item.tenureOrScheme, item.calculationMethod));
+    }
+    const parsed = parseRateNumber(item.generalRate);
+    if (parsed) setRateStr(parsed);
   };
 
   const calc = useMemo(() => {
@@ -64,6 +116,7 @@ export const CustomerCalculatorsTab: React.FC<any> = ({ navigation }) => {
         investedValue: P,
         interestLabel: 'मिळणारे व्याज',
         interestValue: interest,
+        helperNote: 'तिमाही चक्रवाढ व्याज गणनेनुसार',
       };
     }
 
@@ -80,27 +133,28 @@ export const CustomerCalculatorsTab: React.FC<any> = ({ navigation }) => {
         investedValue: totalInvested,
         interestLabel: 'मिळणारे व्याज',
         interestValue: interest,
+        helperNote: `${n} मासिक हप्त्यांवर आधारित अंदाज`,
       };
     }
 
-    // Loan EMI: P * i * (1+i)^n / ((1+i)^n - 1)
-    const i = r / 1200;
-    const emi =
-      i > 0
-        ? Math.round((P * i * Math.pow(1 + i, n)) / (Math.pow(1 + i, n) - 1))
-        : Math.round(P / n);
-    const totalPayable = emi * n;
-    const totalInterest = Math.max(0, totalPayable - P);
+    // Scheme-aware Loan Calculation (Reducing EMI / Flat EMI / Daily Reducing / Bullet)
+    const loanCalc = calculateLoanByScheme({
+      principal: P,
+      months: n,
+      annualRate: r,
+      method: loanMethod,
+    });
     return {
-      effectiveRate: r,
-      primaryLabel: 'अंदाजित मासिक हप्ता (EMI)',
-      primaryValue: emi,
+      effectiveRate: loanCalc.effectiveRate,
+      primaryLabel: loanCalc.primaryLabel,
+      primaryValue: loanCalc.primaryValue,
       investedLabel: 'कर्ज मुद्दल',
       investedValue: P,
       interestLabel: 'एकूण व्याज',
-      interestValue: totalInterest,
+      interestValue: loanCalc.totalInterest,
+      helperNote: loanCalc.helperNote,
     };
-  }, [amountStr, monthsStr, rateStr, mode, seniorCitizen]);
+  }, [amountStr, monthsStr, rateStr, mode, seniorCitizen, loanMethod]);
 
   const totalBar = calc.investedValue + calc.interestValue;
   const principalPct = totalBar > 0 ? Math.round((calc.investedValue / totalBar) * 100) : 100;
@@ -113,12 +167,12 @@ export const CustomerCalculatorsTab: React.FC<any> = ({ navigation }) => {
       : ['100000', '200000', '500000', '1000000'];
 
   const tenurePresets = ['12', '24', '36', '60'];
-  const rates = data?.interestRates || [];
 
   return (
     <ScrollView
       style={[styles.screen, { backgroundColor: colors.background }]}
       contentContainerStyle={styles.content}
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={reloadData} />}
       keyboardShouldPersistTaps="handled"
       showsVerticalScrollIndicator={false}
     >
@@ -170,6 +224,11 @@ export const CustomerCalculatorsTab: React.FC<any> = ({ navigation }) => {
         <Text style={[styles.resultHeroValue, TABULAR_NUMS]}>
           ₹{calc.primaryValue.toLocaleString('en-IN')}
         </Text>
+        {calc.helperNote ? (
+          <Text style={{ color: 'rgba(255,255,255,0.82)', fontSize: 11, fontWeight: '600', marginBottom: 8 }}>
+            {calc.helperNote}
+          </Text>
+        ) : null}
 
         {/* Visual Principal vs Interest Bar */}
         <View style={styles.ratioTrack}>
@@ -195,6 +254,72 @@ export const CustomerCalculatorsTab: React.FC<any> = ({ navigation }) => {
 
       {/* Calculator Inputs Card */}
       <View style={[styles.formCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
+        {mode === 'EMI' && (
+          <>
+            {loanSchemes.length > 0 && (
+              <>
+                <Text style={[styles.lbl, { color: colors.textSecondary }]}>संस्थेची कर्ज योजना निवडा</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.schemeChipScroll}>
+                  {loanSchemes.map((sch) => {
+                    const active = selectedLoanSchemeName === sch.tenureOrScheme;
+                    return (
+                      <TouchableOpacity
+                        key={sch.id}
+                        style={[
+                          styles.presetChip,
+                          {
+                            backgroundColor: active ? colors.primaryDark : colors.surfaceMuted,
+                            borderColor: active ? colors.primaryDark : colors.border,
+                          },
+                        ]}
+                        onPress={() => applySansthaRate(sch)}
+                      >
+                        <Text style={{ fontSize: 11, fontWeight: '800', color: active ? '#FFFFFF' : colors.textSecondary }}>
+                          {sch.tenureOrScheme} ({sch.generalRate})
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              </>
+            )}
+
+            <Text style={[styles.lbl, { color: colors.textSecondary }]}>व्याज गणना पद्धत (Scheme Rule)</Text>
+            <View style={styles.presetRow}>
+              {(
+                [
+                  { key: 'REDUCING_EMI', label: 'Reducing EMI' },
+                  { key: 'FLAT_EMI', label: 'Flat EMI' },
+                  { key: 'DAILY_REDUCING', label: 'Daily' },
+                  { key: 'BULLET', label: 'Bullet / ठेव तारण' },
+                ] as const
+              ).map((m) => {
+                const active = loanMethod === m.key;
+                return (
+                  <TouchableOpacity
+                    key={m.key}
+                    style={[
+                      styles.presetChip,
+                      {
+                        backgroundColor: active ? colors.primary : colors.surfaceMuted,
+                        borderColor: active ? colors.primary : colors.border,
+                      },
+                    ]}
+                    onPress={() => {
+                      triggerLightHaptic();
+                      setLoanMethod(m.key);
+                    }}
+                  >
+                    <Text style={{ fontSize: 11, fontWeight: '800', color: active ? '#FFFFFF' : colors.textSecondary }}>
+                      {m.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </>
+        )}
+
         <Text style={[styles.lbl, { color: colors.textSecondary }]}>
           {mode === 'RD' ? 'मासिक हप्ता रक्कम (₹)' : mode === 'FD' ? 'ठेव रक्कम (₹)' : 'कर्ज रक्कम (₹)'}
         </Text>
@@ -301,7 +426,12 @@ export const CustomerCalculatorsTab: React.FC<any> = ({ navigation }) => {
             triggerLightHaptic();
             triggerServiceModal({
               type: mode === 'EMI' ? 'LOAN_APPLY' : 'DEPOSIT_OPEN',
-              title: mode === 'FD' ? 'मुदत ठेव (FD)' : mode === 'RD' ? 'आवर्ती ठेव (RD)' : 'व्यवसाय कर्ज',
+              title:
+                mode === 'FD'
+                  ? 'मुदत ठेव (FD)'
+                  : mode === 'RD'
+                  ? 'आवर्ती ठेव (RD)'
+                  : selectedLoanSchemeName || 'व्यवसाय कर्ज',
               amount: amountStr,
               subtitle: `कॅल्क्युलेटरमधून विनंती • ${monthsStr} महिने • ${calc.effectiveRate.toFixed(2)}%`,
             });
@@ -319,33 +449,51 @@ export const CustomerCalculatorsTab: React.FC<any> = ({ navigation }) => {
       {/* Official Sanstha Interest Rate Card */}
       <SectionHeader title="संस्थेचे चालू व्याजदर तक्ता (Interest Rates)" />
       <View style={[styles.rateTableCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
-        {rates.map((r, idx) => (
-          <View
-            key={r.id}
-            style={[
-              styles.rateRow,
-              idx < rates.length - 1 && { borderBottomWidth: 1, borderBottomColor: colors.border },
-            ]}
-          >
-            <View style={{ flex: 1 }}>
-              <Text style={{ fontSize: 13, fontWeight: '700', color: colors.text }}>{r.tenureOrScheme}</Text>
-              <Text style={{ fontSize: 11, color: colors.textMuted, marginTop: 1 }}>किमान: {r.minAmount}</Text>
-            </View>
-            <View style={{ alignItems: 'flex-end' }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                <Percent size={12} color={colors.primaryDark} />
-                <Text style={[TABULAR_NUMS, { fontSize: 14, fontWeight: '900', color: colors.primaryDark }]}>
-                  {r.generalRate}
+        {rates.length === 0 ? (
+          <Text style={{ textAlign: 'center', color: colors.textMuted, paddingVertical: 20, fontSize: 12.5 }}>
+            संस्थेचे चालू व्याजदर लवकरच सर्व्हरवरून अपडेट होतील.
+          </Text>
+        ) : (
+          rates.map((r, idx) => (
+            <TouchableOpacity
+              key={r.id}
+              style={[
+                styles.rateRow,
+                idx < rates.length - 1 && { borderBottomWidth: 1, borderBottomColor: colors.border },
+              ]}
+              onPress={() => applySansthaRate(r)}
+              activeOpacity={0.75}
+            >
+              <View style={{ flex: 1 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <StatusPill
+                    label={r.category}
+                    tone={r.category === 'LOAN' ? 'warning' : r.category === 'RD' ? 'primary' : 'success'}
+                  />
+                  <Text style={{ fontSize: 13, fontWeight: '700', color: colors.text, flexShrink: 1 }} numberOfLines={1}>
+                    {r.tenureOrScheme}
+                  </Text>
+                </View>
+                <Text style={{ fontSize: 11, color: colors.textMuted, marginTop: 2 }}>
+                  किमान: {r.minAmount || '-'} • टॅप करून दर लागू करा
                 </Text>
               </View>
-              {r.seniorRate ? (
-                <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.successText }}>
-                  ज्येष्ठ: {r.seniorRate}
-                </Text>
-              ) : null}
-            </View>
-          </View>
-        ))}
+              <View style={{ alignItems: 'flex-end' }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                  <Percent size={12} color={colors.primaryDark} />
+                  <Text style={[TABULAR_NUMS, { fontSize: 14, fontWeight: '900', color: colors.primaryDark }]}>
+                    {r.generalRate}
+                  </Text>
+                </View>
+                {r.seniorRate ? (
+                  <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.successText }}>
+                    ज्येष्ठ: {r.seniorRate}
+                  </Text>
+                ) : null}
+              </View>
+            </TouchableOpacity>
+          ))
+        )}
       </View>
     </ScrollView>
   );
@@ -415,6 +563,7 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   presetRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginBottom: 8 },
+  schemeChipScroll: { gap: 7, paddingBottom: 9 },
   presetChip: {
     paddingHorizontal: 10,
     paddingVertical: 6,

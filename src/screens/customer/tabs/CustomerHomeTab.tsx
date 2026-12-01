@@ -25,6 +25,7 @@ import {
 } from 'lucide-react-native';
 import { useThemeColors } from '../../../context/ThemeContext';
 import { useAuth } from '../../../context/AuthContext';
+import { useToast } from '../../../components/ui/ToastProvider';
 import { SectionHeader } from '../../../components/ui/AppCard';
 import { SkeletonCard } from '../../../components/ui/SkeletonCard';
 import { StatusPill } from '../../../components/ui/StatusPill';
@@ -35,6 +36,7 @@ import { useCustomerDashboard } from '../CustomerDashboardContext';
 export const CustomerHomeTab: React.FC<any> = ({ navigation }) => {
   const { colors } = useThemeColors();
   const { currentUser } = useAuth();
+  const { showToast } = useToast();
   const {
     data,
     loading,
@@ -46,6 +48,7 @@ export const CustomerHomeTab: React.FC<any> = ({ navigation }) => {
     maskInr,
     openPassbook,
     openFdCertificate,
+    openDueDetails,
     triggerServiceModal,
   } = useCustomerDashboard();
 
@@ -60,19 +63,23 @@ export const CustomerHomeTab: React.FC<any> = ({ navigation }) => {
   const summary = data?.summary;
   const dueReminders = data?.dueReminders || [];
   const recentActivity = data?.recentActivity || [];
-  const firstPigmy = data?.accounts.pigmyAccounts[0];
+  const savingAccounts = data?.accounts.savingAccounts || [];
+  const primarySaving =
+    savingAccounts.find((a) => String(a.status || '').toLowerCase() === 'active') ||
+    savingAccounts[0];
   const firstFd = data?.accounts.fdAccounts[0];
 
   const quickActions = [
     {
-      key: 'passbook',
-      label: 'पासबुक',
-      bg: PRODUCT_THEME.PIGMY.bg,
-      icon: <BookOpen size={19} color={PRODUCT_THEME.PIGMY.accent} />,
+      key: 'saving_passbook',
+      label: 'सेव्हिंग पासबुक',
+      bg: PRODUCT_THEME.SAVING.bg,
+      icon: <BookOpen size={19} color={PRODUCT_THEME.SAVING.accent} />,
       onPress: () => {
-        if (firstPigmy) {
-          openPassbook('PIGMY', firstPigmy.accountId);
+        if (primarySaving) {
+          openPassbook('SAVING', primarySaving.accountId);
         } else {
+          showToast('सध्या तुमच्या नावावर बचत (Saving) खाते उपलब्ध नाही.', 'warning', 'बचत खाते नाही');
           navigation.navigate('CustomerAccounts');
         }
       },
@@ -221,39 +228,49 @@ export const CustomerHomeTab: React.FC<any> = ({ navigation }) => {
         </View>
       ) : null}
 
-      {/* Upcoming Due Reminders */}
+      {/* Upcoming / Overdue Due Reminders */}
       {dueReminders.length > 0 && (
         <>
-          <SectionHeader title="आगामी देय हप्ते (Upcoming Dues)" />
+          <SectionHeader title="देय व थकीत हप्ते (Dues & Overdue)" />
           <View style={{ gap: 8, marginBottom: 14 }}>
-            {dueReminders.map((due) => (
-              <View
-                key={due.id}
-                style={[styles.dueCard, { backgroundColor: colors.warningBg, borderColor: '#FCD34D' }]}
-              >
-                <CalendarClock size={18} color={colors.warningText} />
-                <View style={{ flex: 1 }}>
-                  <Text style={{ fontSize: 13, fontWeight: '800', color: colors.warningText }}>{due.title}</Text>
-                  <Text style={{ fontSize: 11.5, color: colors.warningText, opacity: 0.9, marginTop: 1 }}>
-                    देय दिनांक: {due.dueDate} ({due.daysLeft} दिवस बाकी) • ₹{due.amount.toLocaleString('en-IN')}
-                  </Text>
-                </View>
+            {dueReminders.map((due) => {
+              const isOverdue = due.daysLeft < 0 || due.status === 'OVERDUE';
+              const daysText =
+                due.daysLeft < 0
+                  ? `${Math.abs(due.daysLeft)} दिवस थकीत (Overdue)`
+                  : due.daysLeft === 0
+                  ? 'आज देय'
+                  : `${due.daysLeft} दिवस बाकी`;
+              const cardBg = isOverdue ? colors.dangerBg : colors.warningBg;
+              const cardBorder = isOverdue ? '#FCA5A5' : '#FCD34D';
+              const cardText = isOverdue ? colors.dangerText : colors.warningText;
+              const handleOpenDetails = () =>
+                openDueDetails(due, () => navigation.navigate('CustomerServices'));
+              return (
                 <TouchableOpacity
-                  style={[styles.dueActionBtn, { backgroundColor: colors.warningText }]}
-                  onPress={() => {
-                    triggerLightHaptic();
-                    triggerServiceModal({
-                      type: 'DOORSTEP_PICKUP',
-                      title: due.title,
-                      amount: String(due.amount),
-                    });
-                    navigation.navigate('CustomerServices');
-                  }}
+                  key={due.id}
+                  style={[styles.dueCard, { backgroundColor: cardBg, borderColor: cardBorder }]}
+                  onPress={handleOpenDetails}
+                  activeOpacity={0.82}
                 >
-                  <Text style={{ color: '#FFFFFF', fontSize: 11, fontWeight: '800' }}>एजंट बोलवा</Text>
+                  <CalendarClock size={18} color={cardText} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontSize: 13, fontWeight: '800', color: cardText }}>{due.title}</Text>
+                    <Text style={{ fontSize: 11.5, color: cardText, opacity: 0.92, marginTop: 1 }}>
+                      देय दिनांक: {due.dueDate} ({daysText}) • ₹{Math.round(Number(due.amount || 0)).toLocaleString('en-IN')}
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    style={[styles.dueActionBtn, { backgroundColor: cardText, flexDirection: 'row', alignItems: 'center', gap: 3 }]}
+                    onPress={handleOpenDetails}
+                    activeOpacity={0.85}
+                  >
+                    <Text style={{ color: '#FFFFFF', fontSize: 11, fontWeight: '800' }}>तपशील</Text>
+                    <ChevronRight size={12} color="#FFFFFF" />
+                  </TouchableOpacity>
                 </TouchableOpacity>
-              </View>
-            ))}
+              );
+            })}
           </View>
         </>
       )}
@@ -272,7 +289,7 @@ export const CustomerHomeTab: React.FC<any> = ({ navigation }) => {
             activeOpacity={0.78}
           >
             <View style={[styles.quickIconBox, { backgroundColor: act.bg }]}>{act.icon}</View>
-            <Text style={[styles.quickLabel, { color: colors.text }]} numberOfLines={1}>
+            <Text style={[styles.quickLabel, { color: colors.text }]} numberOfLines={2}>
               {act.label}
             </Text>
           </TouchableOpacity>
@@ -320,7 +337,7 @@ export const CustomerHomeTab: React.FC<any> = ({ navigation }) => {
                   {tx.narration}
                 </Text>
                 <Text style={{ fontSize: 11, color: colors.textMuted, marginTop: 1 }}>
-                  A/c {tx.accountNo} • {tx.reference}
+                  A/c {String(tx.accountNo || '').replace(/\s+/g, ' ').trim()} • {tx.reference}
                 </Text>
               </View>
               <View style={{ alignItems: 'flex-end' }}>
@@ -332,9 +349,11 @@ export const CustomerHomeTab: React.FC<any> = ({ navigation }) => {
                 >
                   {isDebit ? `-₹${tx.drAmount.toLocaleString('en-IN')}` : `+₹${tx.crAmount.toLocaleString('en-IN')}`}
                 </Text>
-                <Text style={[TABULAR_NUMS, { fontSize: 10.5, color: colors.textMuted, marginTop: 2 }]}>
-                  शिल्लक {maskInr(tx.balance)}
-                </Text>
+                {Number(tx.balance) > 0 ? (
+                  <Text style={[TABULAR_NUMS, { fontSize: 10.5, color: colors.textMuted, marginTop: 2 }]}>
+                    शिल्लक {maskInr(tx.balance)}
+                  </Text>
+                ) : null}
               </View>
             </TouchableOpacity>
           );
@@ -427,7 +446,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
-  quickLabel: { fontSize: 10.5, fontWeight: '800', textAlign: 'center' },
+  quickLabel: { fontSize: 10.2, lineHeight: 13.5, fontWeight: '800', textAlign: 'center' },
   sectionHeaderRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',

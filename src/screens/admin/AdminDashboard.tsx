@@ -55,9 +55,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onSelectReceipt 
     }
   }, [selectedBranchId]);
 
-  // Keep Manager data cleanly synchronized without triggering pull-to-refresh flicker or Live loops
-  const demoCollectionsCount = isDemoMode ? collections.length : 0;
-  const demoAccountsCount = isDemoMode ? accounts.length : 0;
+  // Keep Manager data cleanly synchronized in Demo Mode without triggering Live CBS infinite loops
+  const demoSyncKey = useMemo(() => {
+    if (!isDemoMode) return 'LIVE';
+    const approvalsSig = managerApprovals.map((a) => `${a.id}:${a.status}`).join('|');
+    const agentsSig = managerAgents.map((a) => `${a.id}:${a.cashInHand}:${a.isLocked}`).join('|');
+    return `${collections.length}_${accounts.length}_${approvalsSig}_${agentsSig}`;
+  }, [isDemoMode, collections.length, accounts.length, managerApprovals, managerAgents]);
 
   useEffect(() => {
     let mounted = true;
@@ -69,7 +73,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onSelectReceipt 
     return () => {
       mounted = false;
     };
-  }, [selectedBranchId, isDemoMode, demoCollectionsCount, demoAccountsCount, managerApprovals, managerAgents]);
+  }, [selectedBranchId, isDemoMode, demoSyncKey]);
 
   const pendingApprovalsCount = useMemo(
     () => (data?.approvals || []).filter((a) => a.status === 'PENDING').length,

@@ -24,9 +24,12 @@ import {
   BookOpen,
   UserPlus,
   Check,
+  FileDown,
+  Printer,
 } from 'lucide-react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useThemeColors } from '../../context/ThemeContext';
+import { useToast } from '../ui/ToastProvider';
 import {
   PigmiAccount,
   CustomerDoorstepProfile,
@@ -36,7 +39,9 @@ import {
 } from '../../types';
 import { PRODUCT_THEME, RADIUS, TABULAR_NUMS } from '../../theme/tokens';
 import { StatusPill } from '../ui/StatusPill';
-import { triggerLightHaptic } from '../../utils/haptics';
+import { triggerLightHaptic, triggerSuccessHaptic, triggerErrorHaptic } from '../../utils/haptics';
+import { inferLoanCalculationMethod, getLoanMethodShortTag } from '../../utils/loanCalculator';
+import { PdfExportAction, exportPassbookStatementPdf } from '../../utils/statementPdf';
 
 interface DoorstepHubModalProps {
   customer: PigmiAccount | null;
@@ -57,14 +62,17 @@ export const DoorstepHubModal: React.FC<DoorstepHubModalProps> = ({
   if (!customer) return null;
 
   const allPigmy = profile?.pigmyAccounts || [];
-  const selectedPigmy = allPigmy.filter(
-    (p) =>
-      customer.accountNumber === p.accountNo ||
-      customer.id === `acc_${p.accountId}` ||
-      String(customer.id).replace('acc_', '') === String(p.accountId) ||
-      (customer.oldAccountNo && p.oldAccountNo && customer.oldAccountNo.trim() === p.oldAccountNo.trim())
-  );
-  const displayPigmy = selectedPigmy.length > 0 ? selectedPigmy : allPigmy.length > 0 ? [allPigmy[0]] : [];
+  const isMatchedPigmy = (p: any) =>
+    customer.accountNumber === p.accountNo ||
+    customer.id === `acc_${p.accountId}` ||
+    String(customer.id).replace('acc_', '') === String(p.accountId) ||
+    (customer.oldAccountNo && p.oldAccountNo && customer.oldAccountNo.trim() === p.oldAccountNo.trim());
+  // Show ALL Pigmy accounts of this customer, with the tapped account placed first
+  const displayPigmy = [...allPigmy].sort((a, b) => {
+    const aMatch = isMatchedPigmy(a) ? 0 : 1;
+    const bMatch = isMatchedPigmy(b) ? 0 : 1;
+    return aMatch - bMatch;
+  });
 
   return (
     <Modal visible={true} animationType="slide" transparent onRequestClose={onClose}>
@@ -118,18 +126,26 @@ export const DoorstepHubModal: React.FC<DoorstepHubModalProps> = ({
               ))}
 
               {/* Loans */}
-              {(profile?.loanAccounts || []).map((l) => (
-                <ProductCard
-                  key={`loan_${l.accountId}`}
-                  theme={PRODUCT_THEME.LOAN}
-                  icon={<HandCoins size={20} color={PRODUCT_THEME.LOAN.accent} />}
-                  title={l.productTitle || l.schemeName || PRODUCT_THEME.LOAN.labelMr}
-                  accountNo={l.accountNo}
-                  balanceLabel={`बाकी मुद्दल: ₹${Number(l.currentBalance || 0).toLocaleString('en-IN')}`}
-                  targetLabel={`EMI: ₹${l.targetAmount}`}
-                  onCollect={() => onSelectProduct('LOAN', l, customer.customerName)}
-                />
-              ))}
+              {(profile?.loanAccounts || []).map((l) => {
+                const lMethod = inferLoanCalculationMethod(l.schemeName || l.productTitle, l.calculationMethod);
+                const ratePart = l.interestRate && l.interestRate > 0 ? ` • ${l.interestRate}%` : '';
+                const intPart =
+                  l.accruedInterest && l.accruedInterest > 0
+                    ? ` • व्याज ₹${Math.round(l.accruedInterest).toLocaleString('en-IN')}`
+                    : '';
+                return (
+                  <ProductCard
+                    key={`loan_${l.accountId}`}
+                    theme={PRODUCT_THEME.LOAN}
+                    icon={<HandCoins size={20} color={PRODUCT_THEME.LOAN.accent} />}
+                    title={l.productTitle || l.schemeName || PRODUCT_THEME.LOAN.labelMr}
+                    accountNo={l.accountNo}
+                    balanceLabel={`बाकी मुद्दल: ₹${Number(l.currentBalance || 0).toLocaleString('en-IN')}${intPart}`}
+                    targetLabel={`${lMethod === 'BULLET' ? 'देय' : 'EMI'}: ₹${l.targetAmount} • ${getLoanMethodShortTag(lMethod)}${ratePart}`}
+                    onCollect={() => onSelectProduct('LOAN', l, customer.customerName)}
+                  />
+                );
+              })}
 
               {/* Savings */}
               {(profile?.savingAccounts || []).map((s) => (
@@ -235,6 +251,8 @@ interface QuickCollectSheetProps {
   onChangeMode: (mode: 'CASH' | 'UPI') => void;
   notes: string;
   onChangeNotes: (val: string) => void;
+  cashInHand?: number;
+  cashLimit?: number;
   submitting?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
@@ -253,6 +271,8 @@ export const QuickCollectSheet: React.FC<QuickCollectSheetProps> = ({
   onChangeMode,
   notes,
   onChangeNotes,
+  cashInHand = 0,
+  cashLimit = 0,
   submitting = false,
   onCancel,
   onConfirm,
@@ -261,6 +281,10 @@ export const QuickCollectSheet: React.FC<QuickCollectSheetProps> = ({
   const quickChips = Array.from(
     new Set([100, 200, 500, 1000, ...(defaultAmount && defaultAmount > 0 ? [defaultAmount] : [])])
   ).sort((a, b) => a - b);
+  const numericAmount = parseFloat(amount) || 0;
+  const exceedsCashLimit =
+    paymentMode === 'CASH' && cashLimit > 0 && numericAmount > 0 && cashInHand + numericAmount > cashLimit;
+  const remainingCashCap = Math.max(0, cashLimit - cashInHand);
 
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={onCancel}>
@@ -356,6 +380,42 @@ export const QuickCollectSheet: React.FC<QuickCollectSheetProps> = ({
             </TouchableOpacity>
           </View>
 
+          {/* Cash Limit Warning */}
+          {exceedsCashLimit && (
+            <View
+              style={{
+                backgroundColor: colors.dangerBg,
+                borderColor: '#FCA5A5',
+                borderWidth: 1,
+                borderRadius: RADIUS.md,
+                padding: 10,
+                marginBottom: 10,
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+              }}
+            >
+              <Text style={{ flex: 1, fontSize: 11.5, fontWeight: '700', color: colors.dangerText }}>
+                रोख मर्यादा (₹{cashLimit.toLocaleString('en-IN')}) ओलांडत आहे! उरलेली मर्यादा: ₹{remainingCashCap.toLocaleString('en-IN')}.
+              </Text>
+              <TouchableOpacity
+                style={{
+                  backgroundColor: colors.dangerText,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: RADIUS.sm,
+                }}
+                onPress={() => {
+                  triggerLightHaptic();
+                  onChangeMode('UPI');
+                }}
+              >
+                <Text style={{ color: '#FFFFFF', fontSize: 11, fontWeight: '800' }}>UPI निवडा</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+
           {/* Remarks */}
           <TextInput
             style={[styles.remarksInput, { backgroundColor: colors.surfaceMuted, borderColor: colors.border, color: colors.text }]}
@@ -392,14 +452,65 @@ export const QuickCollectSheet: React.FC<QuickCollectSheetProps> = ({
 };
 
 interface PassbookModalProps {
+  visible?: boolean;
+  loading?: boolean;
   statement: PassbookStatement | null;
   oldAccountNo?: string;
   onClose: () => void;
 }
 
-export const PassbookModal: React.FC<PassbookModalProps> = ({ statement, oldAccountNo, onClose }) => {
+export const PassbookModal: React.FC<PassbookModalProps> = ({
+  visible,
+  loading = false,
+  statement,
+  oldAccountNo,
+  onClose,
+}) => {
   const { colors } = useThemeColors();
-  if (!statement) return null;
+  const { showToast } = useToast();
+  const [pdfBusy, setPdfBusy] = useState<PdfExportAction | null>(null);
+
+  const isVisible = visible !== undefined ? visible : !!statement;
+  if (!isVisible) return null;
+
+  const handleExportPdf = async (action: PdfExportAction) => {
+    if (pdfBusy || !statement) return;
+    triggerLightHaptic();
+    setPdfBusy(action);
+    try {
+      const periodLabel =
+        statement.fromDate && statement.toDate
+          ? `${statement.fromDate} ते ${statement.toDate}`
+          : 'सर्व उपलब्ध व्यवहार';
+
+      await exportPassbookStatementPdf(
+        {
+          productType: 'PIGMY',
+          accountNo: statement.accountNo,
+          oldAccountNo,
+          schemeName: 'पिग्मी ठेव खाते (Pigmy Deposit)',
+          customerName: statement.memberName,
+          currentBalance: Number(statement.closingBalance || statement.currentTotalBalance || 0),
+          periodLabel,
+          transactions: statement.transactions.map((tx) => ({
+            date: tx.date,
+            narration: tx.source === 'MANUAL' ? 'कार्यालयीन नोंद / पावती' : 'पिग्मी वसुली जमा',
+            reference: tx.receiptNo,
+            drAmount: 0,
+            crAmount: Number(tx.creditAmount || 0),
+            balance: Number(tx.runningBalance || 0),
+          })),
+        },
+        action
+      );
+      triggerSuccessHaptic();
+    } catch (err: any) {
+      triggerErrorHaptic();
+      showToast(err?.message || 'पासबुक PDF तयार करताना त्रुटी आली.', 'error', 'PDF त्रुटी');
+    } finally {
+      setPdfBusy(null);
+    }
+  };
 
   return (
     <Modal visible={true} animationType="slide" transparent onRequestClose={onClose}>
@@ -414,10 +525,10 @@ export const PassbookModal: React.FC<PassbookModalProps> = ({ statement, oldAcco
               </View>
               <View style={{ flex: 1 }}>
                 <Text style={[styles.sheetTitle, { color: colors.text }]} numberOfLines={1}>
-                  {statement.memberName}
+                  {statement?.memberName || 'पासबुक लोड होत आहे...'}
                 </Text>
                 <Text style={{ fontSize: 12, color: colors.textMuted }}>
-                  खाते क्र: {statement.accountNo} {oldAccountNo ? `• जुना #${oldAccountNo}` : ''}
+                  खाते क्र: {statement?.accountNo || '...'} {oldAccountNo ? `• जुना #${oldAccountNo}` : ''}
                 </Text>
               </View>
             </View>
@@ -426,43 +537,87 @@ export const PassbookModal: React.FC<PassbookModalProps> = ({ statement, oldAcco
             </TouchableOpacity>
           </View>
 
-          <View style={[styles.pbSummaryStrip, { backgroundColor: colors.surfaceMuted, borderColor: colors.border }]}>
-            <View style={styles.pbSumCol}>
-              <Text style={[styles.pbSumLabel, { color: colors.textMuted }]}>Total Credit</Text>
-              <Text style={[styles.pbSumVal, TABULAR_NUMS, { color: colors.successText }]}>
-                ₹{Number(statement.totalCredit || 0).toLocaleString('en-IN')}
+          {loading || !statement ? (
+            <View style={{ paddingVertical: 44, alignItems: 'center' }}>
+              <ActivityIndicator size="large" color={colors.primary} />
+              <Text style={{ marginTop: 10, fontSize: 12.5, color: colors.textMuted, fontWeight: '600' }}>
+                पासबुक व्यवहार लोड होत आहेत...
               </Text>
             </View>
-            <View style={styles.pbSumCol}>
-              <Text style={[styles.pbSumLabel, { color: colors.textMuted }]}>Current Balance</Text>
-              <Text style={[styles.pbSumVal, TABULAR_NUMS, { color: colors.primaryDark }]}>
-                ₹{Number(statement.closingBalance || statement.currentTotalBalance || 0).toLocaleString('en-IN')}
-              </Text>
-            </View>
-          </View>
-
-          <ScrollView style={{ maxHeight: 360 }} showsVerticalScrollIndicator={false}>
-            {statement.transactions.length === 0 ? (
-              <Text style={[styles.emptyHubText, { color: colors.textMuted }]}>कोणतेही व्यवहार आढळले नाहीत.</Text>
-            ) : (
-              statement.transactions.map((tx, idx) => (
-                <View key={`${tx.collectionId}_${idx}`} style={[styles.pbTxRow, { borderBottomColor: colors.border }]}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={{ fontSize: 13, fontWeight: '700', color: colors.text }}>{tx.receiptNo}</Text>
-                    <Text style={{ fontSize: 11.5, color: colors.textMuted, marginTop: 2 }}>{tx.date}</Text>
-                  </View>
-                  <View style={{ alignItems: 'flex-end' }}>
-                    <Text style={[TABULAR_NUMS, { fontSize: 14, fontWeight: '800', color: colors.successText }]}>
-                      +₹{Number(tx.creditAmount || 0).toLocaleString('en-IN')}
-                    </Text>
-                    <Text style={[TABULAR_NUMS, { fontSize: 11, color: colors.textMuted }]}>
-                      Bal: ₹{Number(tx.runningBalance || 0).toLocaleString('en-IN')}
-                    </Text>
-                  </View>
+          ) : (
+            <>
+              <View style={[styles.pbSummaryStrip, { backgroundColor: colors.surfaceMuted, borderColor: colors.border }]}>
+                <View style={styles.pbSumCol}>
+                  <Text style={[styles.pbSumLabel, { color: colors.textMuted }]}>Total Credit</Text>
+                  <Text style={[styles.pbSumVal, TABULAR_NUMS, { color: colors.successText }]}>
+                    ₹{Number(statement.totalCredit || 0).toLocaleString('en-IN')}
+                  </Text>
                 </View>
-              ))
-            )}
-          </ScrollView>
+                <View style={styles.pbSumCol}>
+                  <Text style={[styles.pbSumLabel, { color: colors.textMuted }]}>Current Balance</Text>
+                  <Text style={[styles.pbSumVal, TABULAR_NUMS, { color: colors.primaryDark }]}>
+                    ₹{Number(statement.closingBalance || statement.currentTotalBalance || 0).toLocaleString('en-IN')}
+                  </Text>
+                </View>
+              </View>
+
+              {/* PDF Share / Save-Print Action Bar */}
+              <View style={styles.pbPdfRow}>
+                <TouchableOpacity
+                  style={[styles.pbPdfPrimaryBtn, { backgroundColor: colors.primaryDark, opacity: pdfBusy ? 0.7 : 1 }]}
+                  onPress={() => handleExportPdf('SHARE')}
+                  disabled={!!pdfBusy}
+                  activeOpacity={0.82}
+                >
+                  {pdfBusy === 'SHARE' ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <FileDown size={14} color="#FFFFFF" />
+                  )}
+                  <Text style={{ fontSize: 12, fontWeight: '800', color: '#FFFFFF' }}>PDF स्टेटमेंट शेअर</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.pbPdfSecondaryBtn,
+                    { backgroundColor: colors.infoBg, borderColor: colors.border, opacity: pdfBusy ? 0.7 : 1 },
+                  ]}
+                  onPress={() => handleExportPdf('PRINT')}
+                  disabled={!!pdfBusy}
+                  activeOpacity={0.82}
+                >
+                  {pdfBusy === 'PRINT' ? (
+                    <ActivityIndicator size="small" color={colors.primaryDark} />
+                  ) : (
+                    <Printer size={14} color={colors.primaryDark} />
+                  )}
+                  <Text style={{ fontSize: 11.5, fontWeight: '800', color: colors.primaryDark }}>सेव्ह / प्रिंट</Text>
+                </TouchableOpacity>
+              </View>
+
+              <ScrollView style={{ maxHeight: 340 }} showsVerticalScrollIndicator={false}>
+                {statement.transactions.length === 0 ? (
+                  <Text style={[styles.emptyHubText, { color: colors.textMuted }]}>कोणतेही व्यवहार आढळले नाहीत.</Text>
+                ) : (
+                  statement.transactions.map((tx, idx) => (
+                    <View key={`${tx.collectionId}_${idx}`} style={[styles.pbTxRow, { borderBottomColor: colors.border }]}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ fontSize: 13, fontWeight: '700', color: colors.text }}>{tx.receiptNo}</Text>
+                        <Text style={{ fontSize: 11.5, color: colors.textMuted, marginTop: 2 }}>{tx.date}</Text>
+                      </View>
+                      <View style={{ alignItems: 'flex-end' }}>
+                        <Text style={[TABULAR_NUMS, { fontSize: 14, fontWeight: '800', color: colors.successText }]}>
+                          +₹{Number(tx.creditAmount || 0).toLocaleString('en-IN')}
+                        </Text>
+                        <Text style={[TABULAR_NUMS, { fontSize: 11, color: colors.textMuted }]}>
+                          Bal: ₹{Number(tx.runningBalance || 0).toLocaleString('en-IN')}
+                        </Text>
+                      </View>
+                    </View>
+                  ))
+                )}
+              </ScrollView>
+            </>
+          )}
         </View>
       </View>
     </Modal>
@@ -483,8 +638,10 @@ interface CreateCustomerModalProps {
     aadhaar: string;
     pan: string;
     oldAccNo: string;
+    nomineeName: string;
+    nomineeRelation: string;
     schemeId: number;
-  }) => Promise<void>;
+  }) => Promise<boolean | void>;
 }
 
 export const CreateCustomerModal: React.FC<CreateCustomerModalProps> = ({
@@ -503,6 +660,8 @@ export const CreateCustomerModal: React.FC<CreateCustomerModalProps> = ({
   const [aadhaar, setAadhaar] = useState('');
   const [pan, setPan] = useState('');
   const [oldAccNo, setOldAccNo] = useState('');
+  const [nomineeName, setNomineeName] = useState('');
+  const [nomineeRelation, setNomineeRelation] = useState('');
   const [schemeId, setSchemeId] = useState<number>(schemes[0]?.schemeId || 1);
   const [showDropdown, setShowDropdown] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -518,7 +677,7 @@ export const CreateCustomerModal: React.FC<CreateCustomerModalProps> = ({
   const handleSave = async () => {
     setSaving(true);
     try {
-      await onSubmit({
+      const ok = await onSubmit({
         name,
         phone,
         deposit,
@@ -526,14 +685,20 @@ export const CreateCustomerModal: React.FC<CreateCustomerModalProps> = ({
         aadhaar,
         pan,
         oldAccNo,
+        nomineeName,
+        nomineeRelation,
         schemeId: selectedScheme?.schemeId || schemeId,
       });
-      setName('');
-      setPhone('');
-      setAddress('');
-      setAadhaar('');
-      setPan('');
-      setOldAccNo('');
+      if (ok !== false) {
+        setName('');
+        setPhone('');
+        setAddress('');
+        setAadhaar('');
+        setPan('');
+        setOldAccNo('');
+        setNomineeName('');
+        setNomineeRelation('');
+      }
     } finally {
       setSaving(false);
     }
@@ -580,6 +745,14 @@ export const CreateCustomerModal: React.FC<CreateCustomerModalProps> = ({
               </View>
             </View>
             <Field label="जुना खाते क्र. (ऐच्छिक)" value={oldAccNo} onChangeText={setOldAccNo} placeholder="उदा. 9" />
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <View style={{ flex: 1.2 }}>
+                <Field label="वारसदार नाव (Nominee)" value={nomineeName} onChangeText={setNomineeName} placeholder="उदा. सुनीता शिंदे" />
+              </View>
+              <View style={{ flex: 0.8 }}>
+                <Field label="नाते (Relation)" value={nomineeRelation} onChangeText={setNomineeRelation} placeholder="पत्नी / मुलगा" />
+              </View>
+            </View>
 
             <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>योजना निवडा (Scheme)</Text>
             <TouchableOpacity
@@ -862,7 +1035,33 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.lg,
     borderWidth: 1,
     padding: 12,
-    marginBottom: 12,
+    marginBottom: 10,
+  },
+  pbPdfRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 10,
+  },
+  pbPdfPrimaryBtn: {
+    flex: 1.4,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 9.5,
+    paddingHorizontal: 10,
+    borderRadius: RADIUS.md,
+  },
+  pbPdfSecondaryBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 9.5,
+    paddingHorizontal: 8,
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
   },
   pbSumCol: {
     flex: 1,

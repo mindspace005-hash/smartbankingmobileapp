@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -6,6 +6,7 @@ import {
   ScrollView,
   TouchableOpacity,
   ActivityIndicator,
+  RefreshControl,
 } from 'react-native';
 import { CalendarDays, Users, IndianRupee } from 'lucide-react-native';
 import { useAuth } from '../../context/AuthContext';
@@ -28,6 +29,7 @@ export const PigmyBookScreen = () => {
   const [data, setData] = useState<DailySummary[]>([]);
   const [totalCollection, setTotalCollection] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   const filterOptions: { key: FilterOption; label: string }[] = [
     { key: 'Today', label: 'आज' },
@@ -37,9 +39,12 @@ export const PigmyBookScreen = () => {
   ];
 
   const { collections, fetchPigmyBookReport } = useAuth();
+  const fetchRef = useRef(fetchPigmyBookReport);
+  fetchRef.current = fetchPigmyBookReport;
+  const collectionsRef = useRef(collections);
+  collectionsRef.current = collections;
 
-  useEffect(() => {
-    let active = true;
+  const loadReport = useCallback(async (activeFilter: FilterOption, isPull = false) => {
     const mapFilterToApi = (f: FilterOption): 'TODAY' | 'LAST_7_DAYS' | 'THIS_MONTH' | 'LAST_MONTH' => {
       switch (f) {
         case 'Last 7 Days':
@@ -53,44 +58,47 @@ export const PigmyBookScreen = () => {
       }
     };
 
-    const loadReport = async () => {
+    if (isPull) {
+      setRefreshing(true);
+    } else {
       setLoading(true);
-      try {
-        const res = await fetchPigmyBookReport(mapFilterToApi(filter));
-        if (!active) return;
-        setTotalCollection(res.totalCollection || 0);
-        setData(res.dailyRecords || []);
-      } catch {
-        if (!active) return;
-        if (filter === 'Today') {
-          const todayStr = new Date().toLocaleDateString();
-          const todayCollections = collections.filter((c) => c.timestamp.startsWith(todayStr));
-          let sum = 0;
-          const uniqueCustomers = new Set<string>();
-          todayCollections.forEach((c) => {
-            sum += c.amount;
-            uniqueCustomers.add(String(c.accountId));
-          });
-          setTotalCollection(sum);
-          setData(
-            todayCollections.length > 0
-              ? [{ date: todayStr, customers: uniqueCustomers.size, amount: sum }]
-              : []
-          );
-        } else {
-          setTotalCollection(0);
-          setData([]);
-        }
-      } finally {
-        if (active) setLoading(false);
+    }
+    try {
+      const res = await fetchRef.current(mapFilterToApi(activeFilter));
+      setTotalCollection(res.totalCollection || 0);
+      setData(res.dailyRecords || []);
+    } catch {
+      if (activeFilter === 'Today') {
+        const todayStr = new Date().toLocaleDateString();
+        const todayCollections = collectionsRef.current.filter((c) => c.timestamp.startsWith(todayStr));
+        let sum = 0;
+        const uniqueCustomers = new Set<string>();
+        todayCollections.forEach((c) => {
+          sum += c.amount;
+          uniqueCustomers.add(String(c.accountId));
+        });
+        setTotalCollection(sum);
+        setData(
+          todayCollections.length > 0
+            ? [{ date: todayStr, customers: uniqueCustomers.size, amount: sum }]
+            : []
+        );
+      } else {
+        setTotalCollection(0);
+        setData([]);
       }
-    };
+    } finally {
+      if (isPull) {
+        setRefreshing(false);
+      } else {
+        setLoading(false);
+      }
+    }
+  }, []);
 
-    loadReport();
-    return () => {
-      active = false;
-    };
-  }, [filter, collections]);
+  useEffect(() => {
+    loadReport(filter, false);
+  }, [filter, collections.length, loadReport]);
 
   const chartData = data.map((d) => ({
     label: d.date.slice(0, 5),
@@ -102,6 +110,7 @@ export const PigmyBookScreen = () => {
       style={[styles.container, { backgroundColor: colors.background }]}
       contentContainerStyle={styles.content}
       showsVerticalScrollIndicator={false}
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => loadReport(filter, true)} />}
     >
       {/* Filter Chips */}
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipBar}>

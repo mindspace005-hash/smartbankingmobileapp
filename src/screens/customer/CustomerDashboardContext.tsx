@@ -1,5 +1,6 @@
 import React, { createContext, useContext } from 'react';
 import {
+  CustomerDueReminder,
   CustomerFullPortalPayload,
   CustomerPortalAccountItem,
   CustomerServiceRequestType,
@@ -24,6 +25,7 @@ export interface CustomerDashboardContextValue {
   openPassbook: (productType: string, accountId: number) => Promise<void>;
   openFdCertificate: (fd: CustomerPortalAccountItem) => void;
   openLoanSchedule: (loan: CustomerPortalAccountItem) => Promise<void>;
+  openDueDetails: (due: CustomerDueReminder, onNavigateToServices?: () => void) => Promise<void>;
   serviceModalPrefill: ServiceModalPrefill | null;
   triggerServiceModal: (prefill: ServiceModalPrefill) => void;
   clearServiceModalPrefill: () => void;

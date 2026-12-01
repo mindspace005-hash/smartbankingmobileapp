@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { View } from 'react-native';
+import { View, Alert } from 'react-native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { Home, ArrowDownToLine, Users, BarChart3 } from 'lucide-react-native';
 import { useAuth } from '../../context/AuthContext';
@@ -38,9 +38,9 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ onSelectReceipt 
     accounts,
     collections,
     isDemoMode,
-    addCollectionRecord,
     currentUser,
     checkLockStatus,
+    getDashboardSummary,
     createCustomer,
     fetchPigmySchemes,
     bulkSyncCollections,
@@ -63,7 +63,6 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ onSelectReceipt 
   const [doorstepCustomer, setDoorstepCustomer] = useState<PigmiAccount | null>(null);
   const [doorstepProfile, setDoorstepProfile] = useState<CustomerDoorstepProfile | null>(null);
   const [isLoadingProfile, setIsLoadingProfile] = useState(false);
-  const [collectModalAccount, setCollectModalAccount] = useState<PigmiAccount | null>(null);
 
   const [selectedProductCollection, setSelectedProductCollection] = useState<{
     productType: ProductType;
@@ -74,9 +73,12 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ onSelectReceipt 
     currentBalance: number;
     targetAmount: number;
     customerName: string;
+    customerPhone?: string;
     oldAccountNo?: string;
   } | null>(null);
 
+  const [passbookVisible, setPassbookVisible] = useState(false);
+  const [passbookLoading, setPassbookLoading] = useState(false);
   const [passbookModal, setPassbookModal] = useState<PassbookStatement | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [schemes, setSchemes] = useState<PigmyScheme[]>([]);
@@ -156,13 +158,8 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ onSelectReceipt 
     [todayCollections]
   );
 
-  const handleSelectCustomer = useCallback(
+  const openDoorstepHubForAccount = useCallback(
     async (acc: PigmiAccount) => {
-      if (lockStatus.status === 'LOCKED') {
-        triggerErrorHaptic();
-        showToast(lockStatus.message, 'error', 'एजंट लॉक (Locked)');
-        return;
-      }
       triggerLightHaptic();
       setDoorstepCustomer(acc);
       setDoorstepProfile(null);
@@ -192,7 +189,35 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ onSelectReceipt 
         setIsLoadingProfile(false);
       }
     },
-    [agentCustomers, fetchCustomerDoorstepProfile, lockStatus.message, lockStatus.status, showToast]
+    [agentCustomers, fetchCustomerDoorstepProfile]
+  );
+
+  const handleSelectCustomer = useCallback(
+    async (acc: PigmiAccount) => {
+      if (lockStatus.status === 'LOCKED') {
+        triggerErrorHaptic();
+        showToast(lockStatus.message, 'error', 'एजंट लॉक (Locked)');
+        return;
+      }
+      if (isAccCollectedToday(acc)) {
+        Alert.alert(
+          'आजची वसुली आधीच झाली आहे',
+          `${acc.customerName} (A/c ${acc.accountNumber}) यांची आजची वसुली आधीच नोंदवलेली आहे. तुम्हाला पुन्हा अतिरिक्त वसुली किंवा इतर खात्याची (Loan/Saving/RD) वसुली करायची आहे का?`,
+          [
+            { text: 'रद्द करा', style: 'cancel' },
+            {
+              text: 'हो, पुढे जा',
+              onPress: () => {
+                openDoorstepHubForAccount(acc);
+              },
+            },
+          ]
+        );
+        return;
+      }
+      await openDoorstepHubForAccount(acc);
+    },
+    [isAccCollectedToday, lockStatus.message, lockStatus.status, openDoorstepHubForAccount, showToast]
   );
 
   const handleSelectProductToCollect = (
@@ -220,6 +245,7 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ onSelectReceipt 
       currentBalance: item.currentBalance || 0,
       targetAmount: target,
       customerName: custName,
+      customerPhone: doorstepProfile?.mobileNo || doorstepCustomer?.customerPhone || '',
       oldAccountNo: oldAccNo || item.oldAccountNo,
     });
     setInputAmount(target > 0 ? String(target) : '100');
@@ -253,6 +279,7 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ onSelectReceipt 
         accountNo: selectedProductCollection.accountNo,
         oldAccountNo: selectedProductCollection.oldAccountNo,
         customerName: selectedProductCollection.customerName,
+        customerPhone: selectedProductCollection.customerPhone,
         amount: numericAmount,
         paymentMode,
         remarks: notes,
@@ -266,30 +293,6 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ onSelectReceipt 
     } catch (err: any) {
       triggerErrorHaptic();
       showToast(err?.message || 'वसुली नोंदवण्यात अडचण आली.', 'error', 'त्रुटी');
-    } finally {
-      setIsSubmittingCollection(false);
-    }
-  };
-
-  const handleConfirmLegacyCollection = async () => {
-    if (!collectModalAccount) return;
-    const numericAmount = parseFloat(inputAmount);
-    if (!numericAmount || numericAmount <= 0) {
-      triggerErrorHaptic();
-      showToast('कृपया वैध रक्कम प्रविष्ट करा.', 'warning');
-      return;
-    }
-    setIsSubmittingCollection(true);
-    try {
-      const receipt = await addCollectionRecord(collectModalAccount.id, numericAmount, paymentMode, notes);
-      triggerSuccessHaptic();
-      showToast(`पावती ${receipt.receiptNo} नोंदवली!`, 'success', 'वसुली पूर्ण');
-      setCollectModalAccount(null);
-      setNotes('');
-      onSelectReceipt(receipt);
-    } catch (err: any) {
-      triggerErrorHaptic();
-      showToast(err?.message || 'वसुली अयशस्वी झाली.', 'error');
     } finally {
       setIsSubmittingCollection(false);
     }
@@ -322,20 +325,44 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ onSelectReceipt 
     aadhaar: string;
     pan: string;
     oldAccNo: string;
+    nomineeName: string;
+    nomineeRelation: string;
     schemeId: number;
-  }) => {
-    if (isDemoMode) {
-      if (!payload.name.trim()) {
-        showToast('ग्राहकाचे नाव आवश्यक आहे.', 'warning');
-        return;
-      }
-    } else if (!payload.name.trim() || !payload.phone.trim()) {
-      showToast('ग्राहकाचे नाव आणि मोबाईल नंबर आवश्यक आहे.', 'warning');
-      return;
+  }): Promise<boolean> => {
+    const cleanName = payload.name.trim();
+    const cleanPhone = payload.phone.replace(/\D/g, '');
+    const cleanAadhaar = payload.aadhaar.replace(/\D/g, '');
+    const cleanPan = payload.pan.trim().toUpperCase();
+    const depositNum = parseFloat(payload.deposit);
+
+    if (!cleanName) {
+      showToast('ग्राहकाचे पूर्ण नाव आवश्यक आहे.', 'warning');
+      return false;
     }
-    const parts = payload.name.trim().replace(/\s+/g, ' ').split(' ').filter(Boolean);
+    if (!isDemoMode && !/^\d{10}$/.test(cleanPhone)) {
+      showToast('कृपया वैध १० अंकी मोबाईल नंबर प्रविष्ट करा.', 'warning');
+      return false;
+    }
+    if (cleanPhone && !/^\d{10}$/.test(cleanPhone)) {
+      showToast('मोबाईल नंबर नेमका १० अंकी असावा.', 'warning');
+      return false;
+    }
+    if (!depositNum || depositNum <= 0) {
+      showToast('दैनिक ठेव रक्कम ₹० पेक्षा जास्त असावी.', 'warning');
+      return false;
+    }
+    if (cleanAadhaar && !/^\d{12}$/.test(cleanAadhaar)) {
+      showToast('आधार क्रमांक नेमका १२ अंकी असावा.', 'warning');
+      return false;
+    }
+    if (cleanPan && !/^[A-Z]{5}\d{4}[A-Z]$/.test(cleanPan)) {
+      showToast('पॅन क्रमांक योग्य फॉरमॅटमध्ये असावा (उदा. ABCDE1234F).', 'warning');
+      return false;
+    }
+
+    const parts = cleanName.replace(/\s+/g, ' ').split(' ').filter(Boolean);
     const firstName = parts[0] || '';
-    const lastName = parts.length > 1 ? parts[parts.length - 1] : firstName;
+    const lastName = parts.length > 1 ? parts[parts.length - 1] : '';
     const middleName = parts.length > 2 ? parts.slice(1, -1).join(' ') : '';
 
     try {
@@ -343,31 +370,40 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ onSelectReceipt 
         firstName,
         middleName,
         lastName,
-        mobileNo: payload.phone.trim(),
+        mobileNo: cleanPhone,
         address: payload.address.trim(),
-        aadhaarNo: payload.aadhaar.trim(),
-        panNo: payload.pan.trim(),
+        aadhaarNo: cleanAadhaar,
+        panNo: cleanPan,
         oldAccountNo: payload.oldAccNo.trim(),
+        nomineeName: payload.nomineeName.trim(),
+        nomineeRelation: payload.nomineeRelation.trim(),
         pigmySchemeID: payload.schemeId,
-        dailyDepositAmount: parseFloat(payload.deposit) || 100.0,
+        dailyDepositAmount: depositNum,
       });
       triggerSuccessHaptic();
       showToast(result?.message || 'नवीन ग्राहक नोंदणी विनंती पाठवली!', 'success');
       setShowCreateModal(false);
+      return true;
     } catch (err: any) {
       triggerErrorHaptic();
       showToast(err?.message || 'ग्राहक नोंदणी करताना त्रुटी आली.', 'error');
+      return false;
     }
   };
 
   const openAccountPassbook = useCallback(
     async (acc: PigmiAccount) => {
       triggerLightHaptic();
+      setPassbookVisible(true);
+      setPassbookLoading(true);
+      setPassbookModal(null);
       try {
         const stmt = await fetchPassbookStatement(acc.id);
         setPassbookModal(stmt);
       } catch {
         setPassbookModal(getPassbookStatement(acc.id));
+      } finally {
+        setPassbookLoading(false);
       }
     },
     [fetchPassbookStatement, getPassbookStatement]
@@ -482,30 +518,18 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ onSelectReceipt 
           onChangeMode={setPaymentMode}
           notes={notes}
           onChangeNotes={setNotes}
+          cashInHand={
+            getDashboardSummary().pendingCashInHand ?? getDashboardSummary().closingBalance ?? 0
+          }
+          cashLimit={currentUser.limit || 20000}
           submitting={isSubmittingCollection}
           onCancel={() => setSelectedProductCollection(null)}
           onConfirm={handleConfirmMultiCollection}
         />
 
-        <QuickCollectSheet
-          visible={!!collectModalAccount && !selectedProductCollection && !doorstepCustomer}
-          title="त्वरित पिग्मी ठेव"
-          customerName={collectModalAccount?.customerName || ''}
-          accountNo={collectModalAccount?.accountNumber || ''}
-          oldAccountNo={collectModalAccount?.oldAccountNo}
-          defaultAmount={collectModalAccount?.dailyTargetAmount}
-          amount={inputAmount}
-          onChangeAmount={setInputAmount}
-          paymentMode={paymentMode}
-          onChangeMode={setPaymentMode}
-          notes={notes}
-          onChangeNotes={setNotes}
-          submitting={isSubmittingCollection}
-          onCancel={() => setCollectModalAccount(null)}
-          onConfirm={handleConfirmLegacyCollection}
-        />
-
         <PassbookModal
+          visible={passbookVisible}
+          loading={passbookLoading}
           statement={passbookModal}
           oldAccountNo={
             passbookModal
@@ -517,7 +541,10 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ onSelectReceipt 
                 )?.oldAccountNo
               : undefined
           }
-          onClose={() => setPassbookModal(null)}
+          onClose={() => {
+            setPassbookVisible(false);
+            setPassbookModal(null);
+          }}
         />
 
         <CreateCustomerModal

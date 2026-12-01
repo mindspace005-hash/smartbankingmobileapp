@@ -1,12 +1,34 @@
-import React from 'react';
-import { View, Text, Modal, StyleSheet, TouchableOpacity, Linking, Alert, ScrollView } from 'react-native';
-import { CheckCircle2, MessageCircle, Send, Check, ShieldCheck, Clock } from 'lucide-react-native';
+import React, { useState } from 'react';
+import {
+  View,
+  Text,
+  Modal,
+  StyleSheet,
+  TouchableOpacity,
+  Linking,
+  Alert,
+  ScrollView,
+  ActivityIndicator,
+} from 'react-native';
+import {
+  CheckCircle2,
+  MessageCircle,
+  Send,
+  Check,
+  ShieldCheck,
+  Clock,
+  FileDown,
+  Printer,
+  AlertTriangle,
+} from 'lucide-react-native';
 import { CollectionRecord } from '../types';
 import { useThemeColors } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
+import { useToast } from './ui/ToastProvider';
 import { CONFIG } from '../config';
 import { RADIUS, TABULAR_NUMS } from '../theme/tokens';
-import { triggerLightHaptic } from '../utils/haptics';
+import { triggerLightHaptic, triggerSuccessHaptic, triggerErrorHaptic } from '../utils/haptics';
+import { PdfExportAction, exportCollectionReceiptPdf } from '../utils/statementPdf';
 
 interface ReceiptModalProps {
   visible: boolean;
@@ -16,12 +38,27 @@ interface ReceiptModalProps {
 
 export const ReceiptModal: React.FC<ReceiptModalProps> = ({ visible, receipt, onClose }) => {
   const { colors } = useThemeColors();
-  const { accounts } = useAuth();
+  const { accounts, agentCustomers } = useAuth();
+  const { showToast } = useToast();
+  const [pdfBusy, setPdfBusy] = useState<PdfExportAction | null>(null);
+
   if (!receipt) return null;
 
-  const account = accounts.find((a) => a.id === receipt.accountId);
-  const oldNo = receipt.oldAccountNo || account?.oldAccountNo || '';
-  const phone = account?.customerPhone || '';
+  const normRecAcc = String(receipt.accountNumber || '').replace(/\s+/g, '').toLowerCase();
+  const normRecName = String(receipt.customerName || '').trim().toLowerCase();
+  const matchedAcc = accounts.find(
+    (a) =>
+      a.id === String(receipt.accountId) ||
+      a.id === `acc_${receipt.accountId}` ||
+      (normRecAcc && a.accountNumber.replace(/\s+/g, '').toLowerCase() === normRecAcc) ||
+      (normRecName && a.customerName.trim().toLowerCase() === normRecName)
+  );
+  const matchedCust = agentCustomers.find(
+    (c) => normRecName && c.customerName.trim().toLowerCase() === normRecName
+  );
+  const oldNo = receipt.oldAccountNo || matchedAcc?.oldAccountNo || '';
+  const rawPhone = receipt.customerPhone || matchedAcc?.customerPhone || matchedCust?.mobileNo || '';
+  const phone = rawPhone.replace(/\D/g, '').slice(-10);
 
   const prodTitle =
     receipt.productTitle ||
@@ -44,23 +81,43 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ visible, receipt, on
 
   const buildShareMessage = () => {
     const acStr = oldNo ? `${receipt.accountNumber} (जुना: ${oldNo})` : receipt.accountNumber;
-    return `Dear ${receipt.customerName}, your ${prodTitle} amount of Rs.${receipt.amount} for A/c ${acStr} is collected successfully (Ref: ${receipt.receiptNo}). - ${CONFIG.SANSTHA_NAME}`;
+    const balLine =
+      receipt.productType === 'LOAN' && receipt.newPrincipalBalance !== undefined
+        ? `\nउर्वरित मुद्दल: ₹${receipt.newPrincipalBalance.toLocaleString('en-IN')}`
+        : receipt.newBalance !== undefined
+        ? `\nनवीन शिल्लक: ₹${receipt.newBalance.toLocaleString('en-IN')}`
+        : '';
+    return `*${CONFIG.SANSTHA_NAME}*\n🧾 *डिजिटल वसुली ई-पावती*\nखातेदार: ${receipt.customerName}\nखाते प्रकार: ${prodTitle}\nखाते क्र.: ${acStr}\nजमा रक्कम: ₹${receipt.amount.toLocaleString('en-IN')} (${receipt.paymentMode})${balLine}\nपावती क्र.: ${receipt.voucherNo || receipt.receiptNo}\nदिनांक: ${receipt.timestamp}`;
   };
 
   const sendSMS = () => {
     triggerLightHaptic();
     const url = `sms:${phone}?body=${encodeURIComponent(buildShareMessage())}`;
-    Linking.openURL(url).catch(() => Alert.alert('Error', 'Could not open SMS app'));
+    Linking.openURL(url).catch(() => Alert.alert('त्रुटी', 'SMS अ‍ॅप उघडता आले नाही.'));
   };
 
   const sendWhatsApp = () => {
     triggerLightHaptic();
-    let formattedPhone = phone;
-    if (formattedPhone && !formattedPhone.startsWith('+')) {
-      formattedPhone = '+91' + formattedPhone;
+    const formattedPhone = phone ? `+91${phone}` : '';
+    const url = formattedPhone
+      ? `whatsapp://send?phone=${formattedPhone}&text=${encodeURIComponent(buildShareMessage())}`
+      : `whatsapp://send?text=${encodeURIComponent(buildShareMessage())}`;
+    Linking.openURL(url).catch(() => Alert.alert('त्रुटी', 'WhatsApp उघडता आले नाही.'));
+  };
+
+  const handleExportPdf = async (action: PdfExportAction) => {
+    if (pdfBusy) return;
+    triggerLightHaptic();
+    setPdfBusy(action);
+    try {
+      await exportCollectionReceiptPdf(receipt, action, oldNo);
+      triggerSuccessHaptic();
+    } catch (err: any) {
+      triggerErrorHaptic();
+      showToast(err?.message || 'पावती PDF तयार करताना अडचण आली.', 'error', 'PDF त्रुटी');
+    } finally {
+      setPdfBusy(null);
     }
-    const url = `whatsapp://send?phone=${formattedPhone}&text=${encodeURIComponent(buildShareMessage())}`;
-    Linking.openURL(url).catch(() => Alert.alert('Error', 'Could not open WhatsApp'));
   };
 
   const rows: { label: string; value: string; highlight?: boolean }[] = [
@@ -71,6 +128,9 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ visible, receipt, on
     ...(oldNo ? [{ label: 'जुना खाते क्र.', value: oldNo, highlight: true }] : []),
     ...(receipt.productType === 'LOAN'
       ? [
+          ...((receipt.overdueInterestCollected ?? 0) > 0
+            ? [{ label: 'दंडव्याज जमा (Penal)', value: `₹${(receipt.overdueInterestCollected ?? 0).toLocaleString('en-IN')}` }]
+            : []),
           { label: 'व्याज जमा (Interest)', value: `₹${(receipt.regularInterestCollected ?? 0).toLocaleString('en-IN')}` },
           { label: 'मुद्दल जमा (Principal)', value: `₹${(receipt.principalCollected ?? 0).toLocaleString('en-IN')}` },
           ...(receipt.newPrincipalBalance !== undefined
@@ -99,6 +159,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ visible, receipt, on
   ];
 
   const isSynced = receipt.syncStatus === 'SYNCED';
+  const isFailed = receipt.syncStatus === 'SYNC_FAILED';
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
@@ -107,10 +168,16 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ visible, receipt, on
           <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollInner}>
             {/* Top Status Badge */}
             <View style={styles.headerBlock}>
-              <View style={styles.successRing}>
-                <CheckCircle2 size={32} color="#10B981" strokeWidth={2.4} />
+              <View style={[styles.successRing, isFailed && { backgroundColor: '#FEE2E2' }]}>
+                {isFailed ? (
+                  <AlertTriangle size={30} color="#DC2626" strokeWidth={2.4} />
+                ) : (
+                  <CheckCircle2 size={32} color="#10B981" strokeWidth={2.4} />
+                )}
               </View>
-              <Text style={[styles.statusHeadline, { color: '#047857' }]}>VERIFIED & CREDITED</Text>
+              <Text style={[styles.statusHeadline, { color: isFailed ? '#B91C1C' : '#047857' }]}>
+                {isFailed ? 'SYNC FAILED — REVIEW' : 'VERIFIED & CREDITED'}
+              </Text>
               <Text style={[styles.bankSubTitle, { color: colors.textSecondary }]}>{CONFIG.SANSTHA_NAME}</Text>
             </View>
 
@@ -123,18 +190,60 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ visible, receipt, on
               <View
                 style={[
                   styles.syncPill,
-                  { backgroundColor: isSynced ? '#DCFCE7' : '#FEF3C7' },
+                  { backgroundColor: isFailed ? '#FEE2E2' : isSynced ? '#DCFCE7' : '#FEF3C7' },
                 ]}
               >
-                {isSynced ? (
+                {isFailed ? (
+                  <AlertTriangle size={12} color="#B91C1C" />
+                ) : isSynced ? (
                   <ShieldCheck size={12} color="#047857" />
                 ) : (
                   <Clock size={12} color="#B45309" />
                 )}
-                <Text style={{ fontSize: 11, fontWeight: '700', color: isSynced ? '#047857' : '#B45309' }}>
-                  {isSynced ? 'Synced to CBS' : 'Saved Offline • Pending Sync'}
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: '700',
+                    color: isFailed ? '#B91C1C' : isSynced ? '#047857' : '#B45309',
+                  }}
+                >
+                  {isFailed
+                    ? receipt.syncError || 'सर्व्हरने नाकारली'
+                    : isSynced
+                    ? 'Synced to CBS'
+                    : 'Saved Offline • Pending Sync'}
                 </Text>
               </View>
+            </View>
+
+            {/* PDF Receipt Strip */}
+            <View style={styles.pdfRow}>
+              <TouchableOpacity
+                style={[styles.pdfBtn, { backgroundColor: colors.infoBg, borderColor: colors.border }]}
+                onPress={() => handleExportPdf('SHARE')}
+                disabled={!!pdfBusy}
+                activeOpacity={0.82}
+              >
+                {pdfBusy === 'SHARE' ? (
+                  <ActivityIndicator size="small" color={colors.primaryDark} />
+                ) : (
+                  <FileDown size={14} color={colors.primaryDark} />
+                )}
+                <Text style={{ fontSize: 12, fontWeight: '800', color: colors.primaryDark }}>ई-पावती PDF शेअर</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.pdfBtn, { backgroundColor: colors.surfaceMuted, borderColor: colors.border, flex: 0.65 }]}
+                onPress={() => handleExportPdf('PRINT')}
+                disabled={!!pdfBusy}
+                activeOpacity={0.82}
+              >
+                {pdfBusy === 'PRINT' ? (
+                  <ActivityIndicator size="small" color={colors.textSecondary} />
+                ) : (
+                  <Printer size={14} color={colors.textSecondary} />
+                )}
+                <Text style={{ fontSize: 11.5, fontWeight: '800', color: colors.textSecondary }}>प्रिंट</Text>
+              </TouchableOpacity>
             </View>
 
             {/* Ticket Perforation Divider */}
@@ -214,22 +323,22 @@ const styles = StyleSheet.create({
     elevation: 16,
   },
   scrollInner: {
-    paddingTop: 22,
+    paddingTop: 20,
     paddingBottom: 14,
   },
   headerBlock: {
     alignItems: 'center',
     paddingHorizontal: 20,
-    marginBottom: 16,
+    marginBottom: 14,
   },
   successRing: {
-    width: 58,
-    height: 58,
-    borderRadius: 29,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
     backgroundColor: '#DCFCE7',
     justifyContent: 'center',
     alignItems: 'center',
-    marginBottom: 10,
+    marginBottom: 8,
   },
   statusHeadline: {
     fontSize: 13,
@@ -246,7 +355,7 @@ const styles = StyleSheet.create({
     marginHorizontal: 20,
     borderRadius: RADIUS.lg,
     borderWidth: 1,
-    paddingVertical: 14,
+    paddingVertical: 13,
     paddingHorizontal: 16,
     alignItems: 'center',
   },
@@ -257,7 +366,7 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
   },
   heroAmount: {
-    fontSize: 34,
+    fontSize: 32,
     fontWeight: '900',
     marginTop: 4,
     marginBottom: 8,
@@ -270,10 +379,26 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     borderRadius: RADIUS.pill,
   },
+  pdfRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginHorizontal: 20,
+    marginTop: 10,
+  },
+  pdfBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 8.5,
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
+  },
   perforationRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginVertical: 16,
+    marginVertical: 14,
   },
   notchLeft: {
     width: 14,
@@ -297,7 +422,7 @@ const styles = StyleSheet.create({
   },
   detailsSection: {
     paddingHorizontal: 22,
-    gap: 10,
+    gap: 9,
   },
   detailRow: {
     flexDirection: 'row',
@@ -319,7 +444,7 @@ const styles = StyleSheet.create({
   footerNote: {
     fontSize: 11,
     textAlign: 'center',
-    marginTop: 18,
+    marginTop: 16,
     paddingHorizontal: 16,
   },
   actionBar: {

@@ -13,6 +13,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../components/ui/ToastProvider';
 import {
   CollectionRecord,
+  CustomerDueReminder,
   CustomerFullPortalPayload,
   CustomerPortalAccountItem,
   CustomerLoanEmiItem,
@@ -22,13 +23,15 @@ import {
   CustomerPassbookModal,
   FdCertificateModal,
   LoanEmiScheduleModal,
+  DueDetailsModal,
 } from './CustomerModals';
 import { CustomerHomeTab } from './tabs/CustomerHomeTab';
 import { CustomerAccountsTab } from './tabs/CustomerAccountsTab';
 import { CustomerServicesTab } from './tabs/CustomerServicesTab';
 import { CustomerCalculatorsTab } from './tabs/CustomerCalculatorsTab';
 import { CustomerProfileTab } from './tabs/CustomerProfileTab';
-import { triggerLightHaptic, triggerSuccessHaptic } from '../../utils/haptics';
+import { triggerLightHaptic, triggerSuccessHaptic, triggerErrorHaptic } from '../../utils/haptics';
+import { PdfExportAction, exportLoanStatementPdf } from '../../utils/statementPdf';
 
 interface CustomerDashboardProps {
   onSelectReceipt: (receipt: CollectionRecord) => void;
@@ -64,9 +67,18 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = () => {
     currentBalance: number;
     transactions: any[];
   } | null>(null);
+  const [passbookAccountMeta, setPassbookAccountMeta] = useState<CustomerPortalAccountItem | null>(null);
+  const [passbookLoanSchedule, setPassbookLoanSchedule] = useState<CustomerLoanEmiItem[]>([]);
+  const [passbookDueReminder, setPassbookDueReminder] = useState<CustomerDueReminder | null>(null);
+  const [loanPdfBusy, setLoanPdfBusy] = useState<PdfExportAction | null>(null);
   const [selectedFd, setSelectedFd] = useState<CustomerPortalAccountItem | null>(null);
   const [selectedLoan, setSelectedLoan] = useState<CustomerPortalAccountItem | null>(null);
   const [loanSchedule, setLoanSchedule] = useState<CustomerLoanEmiItem[]>([]);
+  const [selectedDue, setSelectedDue] = useState<CustomerDueReminder | null>(null);
+  const [selectedDueAccount, setSelectedDueAccount] = useState<CustomerPortalAccountItem | null>(null);
+  const [dueSchedule, setDueSchedule] = useState<CustomerLoanEmiItem[]>([]);
+  const [dueScheduleLoading, setDueScheduleLoading] = useState(false);
+  const dueNavCallbackRef = useRef<(() => void) | null>(null);
   const [serviceModalPrefill, setServiceModalPrefill] = useState<ServiceModalPrefill | null>(null);
 
   const fetchRef = useRef(fetchCustomerFullPortal);
@@ -86,7 +98,13 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = () => {
     }
   }, []);
 
-  const demoCollectionsCount = isDemoMode ? collections.length : 0;
+  // Keep Customer portal synchronized in Demo Mode without triggering Live CBS infinite loops
+  const demoSyncKey = useMemo(() => {
+    if (!isDemoMode) return 'LIVE';
+    const reqSig = customerServiceRequests.map((r) => `${r.id}:${r.status}`).join('|');
+    const aprSig = managerApprovals.map((a) => `${a.id}:${a.status}`).join('|');
+    return `${collections.length}_${reqSig}_${aprSig}`;
+  }, [isDemoMode, collections.length, customerServiceRequests, managerApprovals]);
 
   useEffect(() => {
     let mounted = true;
@@ -108,7 +126,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = () => {
     return () => {
       mounted = false;
     };
-  }, [isDemoMode, demoCollectionsCount, customerServiceRequests, managerApprovals]);
+  }, [isDemoMode, demoSyncKey]);
 
   const toggleHideBalances = useCallback(() => {
     setHideBalances((p) => !p);
@@ -128,16 +146,136 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = () => {
       triggerLightHaptic();
       setPassbookLoading(true);
       setPassbookData({ productType, accountNo: '', currentBalance: 0, transactions: [] });
+      setPassbookLoanSchedule([]);
+
+      const normType = String(productType || '').toUpperCase();
+      const allAccounts: CustomerPortalAccountItem[] = [
+        ...(data?.accounts.pigmyAccounts || []),
+        ...(data?.accounts.savingAccounts || []),
+        ...(data?.accounts.rdAccounts || []),
+        ...(data?.accounts.fdAccounts || []),
+        ...(data?.accounts.loanAccounts || []),
+      ];
+      const matchedAcc =
+        allAccounts.find((a) => a.productType === normType && a.accountId === accountId) || null;
+      setPassbookAccountMeta(matchedAcc);
+      setPassbookData({
+        productType: normType,
+        accountNo: matchedAcc?.accountNo || '',
+        currentBalance: Number(matchedAcc?.balance || 0),
+        transactions: [],
+      });
+
+      const normAccNo = (val?: string) => String(val || '').replace(/\s+/g, '').toLowerCase();
+      const matchedDue =
+        (data?.dueReminders || []).find(
+          (d) =>
+            d.productType === normType &&
+            matchedAcc &&
+            normAccNo(d.accountNo) === normAccNo(matchedAcc.accountNo)
+        ) || null;
+      setPassbookDueReminder(matchedDue);
+
       try {
-        const pb = await fetchCustomerAccountPassbook(productType, accountId);
-        setPassbookData(pb);
-      } catch {
+        const [pb, sched] = await Promise.all([
+          fetchCustomerAccountPassbook(productType, accountId),
+          normType === 'LOAN'
+            ? fetchCustomerLoanSchedule(accountId).catch(() => [] as CustomerLoanEmiItem[])
+            : Promise.resolve([] as CustomerLoanEmiItem[]),
+        ]);
+        const resolvedBalance =
+          typeof pb?.currentBalance === 'number' && Number.isFinite(pb.currentBalance)
+            ? pb.currentBalance
+            : Number(matchedAcc?.balance || 0);
+        setPassbookData({
+          productType: pb?.productType || normType,
+          accountNo: pb?.accountNo || matchedAcc?.accountNo || '',
+          currentBalance: resolvedBalance,
+          transactions: Array.isArray(pb?.transactions) ? pb.transactions : [],
+        });
+        setPassbookLoanSchedule(sched);
+      } catch (err: any) {
+        triggerErrorHaptic();
+        showToast(
+          err?.response?.data?.message || err?.message || 'पासबुक माहिती लोड करताना अडचण आली.',
+          'error',
+          'पासबुक त्रुटी'
+        );
         setPassbookData(null);
       } finally {
         setPassbookLoading(false);
       }
     },
-    [fetchCustomerAccountPassbook]
+    [data?.accounts, data?.dueReminders, fetchCustomerAccountPassbook, fetchCustomerLoanSchedule, showToast]
+  );
+
+  const handleExportLoanPdf = useCallback(
+    async (
+      loan: CustomerPortalAccountItem,
+      schedule: CustomerLoanEmiItem[],
+      action: PdfExportAction,
+      due?: CustomerDueReminder | null
+    ) => {
+      if (loanPdfBusy) return;
+      triggerLightHaptic();
+      setLoanPdfBusy(action);
+      try {
+        let txRows: {
+          date: string;
+          narration: string;
+          reference?: string;
+          drAmount: number;
+          crAmount: number;
+          balance?: number;
+        }[] = [];
+        try {
+          const pb = await fetchCustomerAccountPassbook('LOAN', loan.accountId);
+          txRows = (pb?.transactions || []).map((t: any) => ({
+            date: t.date || '',
+            narration: t.narration || t.type || '',
+            reference: t.reference || '',
+            drAmount: Number(t.drAmount || 0),
+            crAmount: Number(t.crAmount || 0),
+            balance: Number(t.balance || 0),
+          }));
+        } catch {
+          txRows = [];
+        }
+
+        const normAccNo = (val?: string) => String(val || '').replace(/\s+/g, '').toLowerCase();
+        const effectiveDue =
+          due ??
+          (data?.dueReminders || []).find(
+            (d) => d.productType === 'LOAN' && normAccNo(d.accountNo) === normAccNo(loan.accountNo)
+          ) ??
+          null;
+
+        await exportLoanStatementPdf(
+          {
+            customerName: data?.summary.customerName || 'खातेदार',
+            cifNo: data?.summary.cifNo,
+            memberNo: data?.shareAccount?.memberNo,
+            branchName: data?.summary.branchName,
+            loan,
+            due: effectiveDue,
+            transactions: txRows,
+            schedule,
+          },
+          action
+        );
+        triggerSuccessHaptic();
+      } catch (err: any) {
+        triggerErrorHaptic();
+        showToast(
+          err?.message || 'कर्ज स्टेटमेंट PDF तयार करताना अडचण आली.',
+          'error',
+          'PDF त्रुटी'
+        );
+      } finally {
+        setLoanPdfBusy(null);
+      }
+    },
+    [data?.dueReminders, data?.summary, fetchCustomerAccountPassbook, loanPdfBusy, showToast]
   );
 
   const openFdCertificate = useCallback((fd: CustomerPortalAccountItem) => {
@@ -155,6 +293,45 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = () => {
     [fetchCustomerLoanSchedule]
   );
 
+  const openDueDetails = useCallback(
+    async (due: CustomerDueReminder, onNavigateToServices?: () => void) => {
+      triggerLightHaptic();
+      dueNavCallbackRef.current = onNavigateToServices || null;
+      setSelectedDue(due);
+      setDueSchedule([]);
+
+      const normAccNo = (val?: string) => String(val || '').replace(/\s+/g, '').toLowerCase();
+      const targetAccNo = normAccNo(due.accountNo);
+      const pool: CustomerPortalAccountItem[] =
+        due.productType === 'LOAN'
+          ? data?.accounts.loanAccounts || []
+          : due.productType === 'RD'
+          ? data?.accounts.rdAccounts || []
+          : data?.accounts.pigmyAccounts || [];
+
+      const matched =
+        pool.find((a) => targetAccNo && normAccNo(a.accountNo) === targetAccNo) ||
+        pool[0] ||
+        null;
+      setSelectedDueAccount(matched);
+
+      if (due.productType === 'LOAN' && matched) {
+        setDueScheduleLoading(true);
+        try {
+          const sched = await fetchCustomerLoanSchedule(matched.accountId);
+          setDueSchedule(sched);
+        } catch {
+          setDueSchedule([]);
+        } finally {
+          setDueScheduleLoading(false);
+        }
+      } else {
+        setDueScheduleLoading(false);
+      }
+    },
+    [data?.accounts, fetchCustomerLoanSchedule]
+  );
+
   const triggerServiceModal = useCallback((prefill: ServiceModalPrefill) => {
     setServiceModalPrefill(prefill);
   }, []);
@@ -164,15 +341,23 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = () => {
   }, []);
 
   const handleRequestFdRenewal = async (fd: CustomerPortalAccountItem) => {
-    const req = await submitCustomerServiceRequest({
-      type: 'DEPOSIT_OPEN',
-      title: `FD नूतनीकरण विनंती (${fd.accountNo})`,
-      subtitle: `${fd.schemeName} • मॅच्युरिटी ${fd.maturityDate || ''}`,
-      amount: fd.maturityAmount || fd.balance,
-    });
-    triggerSuccessHaptic();
-    showToast(`नूतनीकरण विनंती क्र. ${req.referenceNo} शाखेकडे पाठवली!`, 'success', 'FD Renewal');
-    setSelectedFd(null);
+    try {
+      const req = await submitCustomerServiceRequest({
+        type: 'DEPOSIT_OPEN',
+        title: `FD नूतनीकरण विनंती (${fd.accountNo})`,
+        subtitle: `${fd.schemeName} • मॅच्युरिटी ${fd.maturityDate || ''}`,
+        amount: fd.maturityAmount || fd.balance,
+      });
+      triggerSuccessHaptic();
+      showToast(`नूतनीकरण विनंती क्र. ${req.referenceNo} शाखेकडे पाठवली!`, 'success', 'FD Renewal');
+      setSelectedFd(null);
+      if (!isDemoMode) {
+        await reloadData();
+      }
+    } catch (err: any) {
+      triggerErrorHaptic();
+      showToast(err?.message || 'FD नूतनीकरण विनंती पाठवताना त्रुटी आली.', 'error', 'सर्व्हर त्रुटी');
+    }
   };
 
   const pendingRequestsCount = useMemo(
@@ -193,6 +378,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = () => {
       openPassbook,
       openFdCertificate,
       openLoanSchedule,
+      openDueDetails,
       serviceModalPrefill,
       triggerServiceModal,
       clearServiceModalPrefill,
@@ -209,6 +395,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = () => {
       openPassbook,
       openFdCertificate,
       openLoanSchedule,
+      openDueDetails,
       serviceModalPrefill,
       triggerServiceModal,
       clearServiceModalPrefill,
@@ -291,8 +478,27 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = () => {
           visible={!!passbookData}
           loading={passbookLoading}
           customerName={data?.summary.customerName || 'खातेदार'}
+          cifNo={data?.summary.cifNo}
+          memberNo={data?.shareAccount?.memberNo}
+          branchName={data?.summary.branchName}
+          accountMeta={passbookAccountMeta}
+          siblingAccounts={
+            passbookData?.productType === 'SAVING' ? data?.accounts.savingAccounts || [] : []
+          }
+          onSwitchAccount={
+            passbookData?.productType === 'SAVING'
+              ? (accId) => openPassbook('SAVING', accId)
+              : undefined
+          }
+          loanSchedule={passbookLoanSchedule}
+          dueReminder={passbookDueReminder}
           passbookData={passbookData}
-          onClose={() => setPassbookData(null)}
+          onClose={() => {
+            setPassbookData(null);
+            setPassbookAccountMeta(null);
+            setPassbookLoanSchedule([]);
+            setPassbookDueReminder(null);
+          }}
         />
 
         <FdCertificateModal
@@ -300,6 +506,8 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = () => {
           fd={selectedFd}
           customerName={data?.summary.customerName || 'खातेदार'}
           cifNo={data?.summary.cifNo || '-'}
+          memberNo={data?.shareAccount?.memberNo}
+          branchName={data?.summary.branchName}
           onClose={() => setSelectedFd(null)}
           onRequestRenewal={handleRequestFdRenewal}
         />
@@ -308,8 +516,51 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = () => {
           visible={!!selectedLoan}
           loan={selectedLoan}
           schedule={loanSchedule}
+          pdfBusy={loanPdfBusy}
+          onExportLoanPdf={
+            selectedLoan
+              ? (action) => handleExportLoanPdf(selectedLoan, loanSchedule, action)
+              : undefined
+          }
           onClose={() => setSelectedLoan(null)}
           onOpenPassbook={(loanId) => openPassbook('LOAN', loanId)}
+        />
+
+        <DueDetailsModal
+          visible={!!selectedDue}
+          due={selectedDue}
+          account={selectedDueAccount}
+          schedule={dueSchedule}
+          scheduleLoading={dueScheduleLoading}
+          pdfBusy={loanPdfBusy}
+          onExportLoanPdf={
+            selectedDue?.productType === 'LOAN' && selectedDueAccount
+              ? (action) =>
+                  handleExportLoanPdf(selectedDueAccount, dueSchedule, action, selectedDue)
+              : undefined
+          }
+          onClose={() => {
+            setSelectedDue(null);
+            setSelectedDueAccount(null);
+            setDueSchedule([]);
+          }}
+          onOpenPassbook={(productType, accountId) => {
+            setSelectedDue(null);
+            openPassbook(productType, accountId);
+          }}
+          onCallAgent={(due, account) => {
+            const cleanAcc = String(account?.accountNo || due.accountNo || '').replace(/\s+/g, ' ').trim();
+            setSelectedDue(null);
+            triggerServiceModal({
+              type: 'DOORSTEP_PICKUP',
+              title: due.title,
+              amount: String(Math.round(Number(due.amount || 0))),
+              subtitle: cleanAcc ? `खाते क्र. ${cleanAcc} • देय दिनांक ${due.dueDate}` : undefined,
+            });
+            if (dueNavCallbackRef.current) {
+              dueNavCallbackRef.current();
+            }
+          }}
         />
       </View>
     </CustomerDashboardProvider>

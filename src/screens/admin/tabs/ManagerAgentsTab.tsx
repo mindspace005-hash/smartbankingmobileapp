@@ -35,7 +35,7 @@ import { openPhoneDialer, openWhatsAppMessage } from '../../../utils/communicati
 import { useManagerDashboard } from '../ManagerDashboardContext';
 
 export const ManagerAgentsTab: React.FC = () => {
-  const { isDemoMode, collections, toggleManagerAgentLock, acceptManagerAgentRemittance } = useAuth();
+  const { isDemoMode, collections, agentPickupRequests, toggleManagerAgentLock, acceptManagerAgentRemittance } = useAuth();
   const { colors } = useThemeColors();
   const { showToast } = useToast();
   const { refreshing, reloadData, data, onSelectReceipt } = useManagerDashboard();
@@ -115,11 +115,16 @@ export const ManagerAgentsTab: React.FC = () => {
 
   const agentDrilldownReceipts = useMemo(() => {
     if (!receiptsAgent) return [];
-    return collections.filter(
-      (c) =>
-        c.agentId === receiptsAgent.id ||
-        (c.agentName && c.agentName.trim() === receiptsAgent.name.trim())
-    );
+    const targetIdNorm = String(receiptsAgent.id || '').replace(/^agt_/i, '').trim();
+    const targetNameNorm = (receiptsAgent.name || '').trim().toLowerCase();
+    return collections.filter((c) => {
+      const colIdNorm = String(c.agentId || '').replace(/^agt_/i, '').trim();
+      const colNameNorm = (c.agentName || '').trim().toLowerCase();
+      return (
+        (targetIdNorm && colIdNorm === targetIdNorm) ||
+        (targetNameNorm && colNameNorm === targetNameNorm)
+      );
+    });
   }, [collections, receiptsAgent]);
 
   return (
@@ -183,6 +188,12 @@ export const ManagerAgentsTab: React.FC = () => {
             agent.cashLimit > 0 ? Math.min(100, Math.round((agent.cashInHand / agent.cashLimit) * 100)) : 0;
           const isOverLimit = agent.cashInHand > agent.cashLimit;
           const isNearLimit = !isOverLimit && limitPct >= 80;
+          const agentNormId = String(agent.id || '').replace(/^agt_/i, '').trim();
+          const pendingPickupsCount = agentPickupRequests.filter((p) => {
+            if (p.status !== 'PENDING' && p.status !== 'ASSIGNED') return false;
+            const pAgId = String(p.assignedAgentId || '').replace(/^agt_/i, '').trim();
+            return (agentNormId && pAgId === agentNormId) || p.assignedAgentName === agent.name;
+          }).length;
 
           return (
             <View
@@ -216,6 +227,7 @@ export const ManagerAgentsTab: React.FC = () => {
                   <Text style={[styles.agentName, { color: colors.text }]}>{agent.name}</Text>
                   <Text style={{ fontSize: 11.5, color: colors.textMuted, marginTop: 1 }}>
                     {agent.branchName} • {agent.assignedCustomersCount} खाती
+                    {pendingPickupsCount > 0 ? ` • ${pendingPickupsCount} पिकअप बाकी` : ''}
                   </Text>
                 </View>
                 <StatusPill
@@ -293,7 +305,7 @@ export const ManagerAgentsTab: React.FC = () => {
                     },
                   ]}
                   onPress={() => handleOpenRemit(agent)}
-                  disabled={agent.cashInHand <= 0}
+                  disabled={agent.cashInHand <= 0 || busyAction}
                   activeOpacity={0.8}
                 >
                   <Banknote size={14} color={agent.cashInHand > 0 ? '#FFFFFF' : colors.textMuted} />
@@ -317,6 +329,7 @@ export const ManagerAgentsTab: React.FC = () => {
                     },
                   ]}
                   onPress={() => handleToggleLock(agent)}
+                  disabled={busyAction}
                   activeOpacity={0.8}
                 >
                   {agent.isLocked ? (
@@ -415,8 +428,9 @@ export const ManagerAgentsTab: React.FC = () => {
               />
 
               <TouchableOpacity
-                style={[styles.confirmBtn, { backgroundColor: colors.primaryDark }]}
+                style={[styles.confirmBtn, { backgroundColor: colors.primaryDark, opacity: busyAction ? 0.65 : 1 }]}
                 onPress={handleConfirmRemit}
+                disabled={busyAction}
                 activeOpacity={0.85}
               >
                 <CheckCircle2 size={17} color="#FFFFFF" />

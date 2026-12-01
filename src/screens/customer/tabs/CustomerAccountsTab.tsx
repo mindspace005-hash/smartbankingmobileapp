@@ -24,6 +24,7 @@ import { SectionHeader } from '../../../components/ui/AppCard';
 import { CustomerPortalAccountItem } from '../../../types';
 import { PRODUCT_THEME, RADIUS, TABULAR_NUMS } from '../../../theme/tokens';
 import { triggerLightHaptic } from '../../../utils/haptics';
+import { inferLoanCalculationMethod, getLoanMethodShortTag } from '../../../utils/loanCalculator';
 import { useCustomerDashboard } from '../CustomerDashboardContext';
 
 type AccountFilter = 'ALL' | 'PIGMY' | 'SAVING' | 'RD' | 'FD' | 'LOAN' | 'SHARES';
@@ -139,6 +140,9 @@ export const CustomerAccountsTab: React.FC = () => {
               isLoan && acc.sanctionedAmount && acc.sanctionedAmount > 0
                 ? Math.min(100, Math.round(((acc.sanctionedAmount - acc.balance) / acc.sanctionedAmount) * 100))
                 : 0;
+            const loanMethod = isLoan
+              ? inferLoanCalculationMethod(acc.schemeName, acc.calculationMethod, acc.totalInstallments)
+              : null;
 
             return (
               <View
@@ -153,6 +157,7 @@ export const CustomerAccountsTab: React.FC = () => {
                         {acc.schemeName}
                       </Text>
                       <StatusPill label={acc.status || 'Active'} tone={acc.status === 'Active' ? 'success' : 'neutral'} />
+                      {loanMethod && <StatusPill label={getLoanMethodShortTag(loanMethod)} tone="neutral" />}
                     </View>
                     <Text style={{ fontSize: 12, color: colors.textMuted, marginTop: 2 }}>
                       A/c: {acc.accountNo} {acc.oldAccountNo ? `• जुना #${acc.oldAccountNo}` : ''}
@@ -209,12 +214,20 @@ export const CustomerAccountsTab: React.FC = () => {
                         परतफेड प्रगती ({loanPaidPct}%)
                       </Text>
                       <Text style={{ fontSize: 11.5, fontWeight: '800', color: colors.warningText }}>
-                        पुढचा EMI: {acc.nextEmiDate || '-'} (₹{(acc.targetAmount || 0).toLocaleString('en-IN')})
+                        {loanMethod === 'BULLET' ? 'देय दिनांक' : 'पुढचा EMI'}: {acc.nextEmiDate || '-'}
+                        {acc.targetAmount && acc.targetAmount > 0 ? ` (₹${acc.targetAmount.toLocaleString('en-IN')})` : ''}
                       </Text>
                     </View>
                     <View style={[styles.track, { backgroundColor: colors.border }]}>
                       <View style={{ width: `${loanPaidPct}%`, height: '100%', backgroundColor: PRODUCT_THEME.LOAN.accent, borderRadius: 4 }} />
                     </View>
+                    {(acc.accruedInterest || acc.penalInterest) ? (
+                      <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.textMuted, marginTop: 5 }}>
+                        {acc.accruedInterest ? `अर्जित व्याज: ₹${Math.round(acc.accruedInterest).toLocaleString('en-IN')}` : ''}
+                        {acc.accruedInterest && acc.penalInterest ? ' • ' : ''}
+                        {acc.penalInterest ? `दंडव्याज: ₹${Math.round(acc.penalInterest).toLocaleString('en-IN')}` : ''}
+                      </Text>
+                    ) : null}
                   </View>
                 ) : null}
 
@@ -253,7 +266,7 @@ export const CustomerAccountsTab: React.FC = () => {
                         activeOpacity={0.82}
                       >
                         <BookOpen size={14} color={colors.primaryDark} />
-                        <Text style={{ color: colors.primaryDark, fontSize: 12, fontWeight: '800' }}>पासबुक पहा</Text>
+                        <Text style={{ color: colors.primaryDark, fontSize: 12, fontWeight: '800' }}>स्टेटमेंट / PDF</Text>
                       </TouchableOpacity>
                     </>
                   ) : (

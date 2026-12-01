@@ -1,14 +1,14 @@
 import React from 'react';
-import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, Alert } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
-import { LogOut, Palette, Globe, Sparkles } from 'lucide-react-native';
+import { LogOut, Palette, Globe, Sparkles, RotateCcw } from 'lucide-react-native';
 import { useThemeColors } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
-import { CONFIG } from '../config';
+import { useToast } from './ui/ToastProvider';
 import { NetworkIndicator } from './NetworkIndicator';
 import { RADIUS } from '../theme/tokens';
 import { UserRole } from '../types';
-import { triggerLightHaptic } from '../utils/haptics';
+import { triggerLightHaptic, triggerSuccessHaptic } from '../utils/haptics';
 
 const DEMO_ROLE_OPTIONS: { key: UserRole; label: string }[] = [
   { key: 'AGENT', label: 'पिग्मी एजंट' },
@@ -17,8 +17,29 @@ const DEMO_ROLE_OPTIONS: { key: UserRole; label: string }[] = [
 ];
 
 export const RoleHeader: React.FC = () => {
-  const { currentRole, currentUser, isDemoMode, switchDemoRole, logout } = useAuth();
+  const { currentRole, currentUser, isDemoMode, sansthaName, switchDemoRole, resetDemoData, logout } = useAuth();
   const { colors, language, toggleTheme, toggleLanguage } = useThemeColors();
+  const { showToast } = useToast();
+
+  const handleConfirmReset = () => {
+    triggerLightHaptic();
+    Alert.alert(
+      'डेमो डेटा रिसेट करा?',
+      'सर्व वसुली, मंजुरी आणि सेवा विनंत्या पुन्हा ताज्या (Fresh Demo) स्थितीत येतील.',
+      [
+        { text: 'रद्द करा', style: 'cancel' },
+        {
+          text: 'रिसेट करा',
+          style: 'destructive',
+          onPress: () => {
+            resetDemoData();
+            triggerSuccessHaptic();
+            showToast('सर्व डेमो डेटा पुन्हा ताजा केला!', 'success', 'Demo Reset');
+          },
+        },
+      ]
+    );
+  };
 
   const initials = (currentUser.name || 'AG')
     .split(' ')
@@ -46,7 +67,7 @@ export const RoleHeader: React.FC = () => {
           </View>
           <View style={styles.nameCol}>
             <Text style={[styles.sansthaTitle, { color: colors.headerSubtext }]} numberOfLines={1}>
-              {CONFIG.SANSTHA_NAME}
+              {sansthaName}
             </Text>
             <View style={styles.userRow}>
               <Text style={styles.userName} numberOfLines={1}>
@@ -134,6 +155,14 @@ export const RoleHeader: React.FC = () => {
               );
             })}
           </View>
+          <TouchableOpacity
+            style={styles.demoResetBtn}
+            onPress={handleConfirmReset}
+            activeOpacity={0.78}
+            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+          >
+            <RotateCcw size={12} color="#FEF3C7" />
+          </TouchableOpacity>
         </View>
       )}
     </LinearGradient>
@@ -284,5 +313,15 @@ const styles = StyleSheet.create({
   demoPillText: {
     fontSize: 11,
     fontWeight: '800',
+  },
+  demoResetBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255,255,255,0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(253, 230, 138, 0.45)',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

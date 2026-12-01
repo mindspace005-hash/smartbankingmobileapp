@@ -36,7 +36,7 @@ import { triggerLightHaptic, triggerSuccessHaptic, triggerErrorHaptic } from '..
 import { useCustomerDashboard } from '../CustomerDashboardContext';
 
 export const CustomerProfileTab: React.FC<any> = ({ navigation }) => {
-  const { changeCustomerMpin } = useAuth();
+  const { isDemoMode, changeCustomerMpin } = useAuth();
   const { colors, language, toggleLanguage, toggleTheme } = useThemeColors();
   const { showToast } = useToast();
   const { data, triggerServiceModal } = useCustomerDashboard();
@@ -267,7 +267,7 @@ export const CustomerProfileTab: React.FC<any> = ({ navigation }) => {
             </View>
 
             <Text style={{ fontSize: 12, fontWeight: '700', color: colors.textSecondary, marginBottom: 5 }}>
-              सध्याचा mPIN (डेमोसाठी ऐच्छिक)
+              {isDemoMode ? 'सध्याचा mPIN (डेमोसाठी ऐच्छिक)' : 'सध्याचा mPIN *'}
             </Text>
             <TextInput
               style={[styles.pinInput, { backgroundColor: colors.surfaceMuted, borderColor: colors.border, color: colors.text }]}
